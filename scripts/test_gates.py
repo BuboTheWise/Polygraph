@@ -3,8 +3,8 @@
 Test correctness gates with demo scenarios showing VALID and INVALID marking.
 """
 
-import sys
-sys.path.insert(0, '.')
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from polygraph_app.concurrency import RequestMetrics, LevelMetrics
 
