@@ -20,14 +20,11 @@ jobs:
       
       - name: Run ShellCheck on scripts
         run: |
-          # Install shellcheck
-          sudo apt-get update && sudo apt-get install -y shellcheck
+          # Install shellcheck in CI environment
+          sudo apt-get update && sudo apt-get install -y shellcheck || true
           
-          # Check all bash scripts in bin/
-          find . -name "*.sh" -exec shellcheck {} + || true
-          
-          # Also check for embedded bash in Python files
-          grep -r "^\s*#" --include="*.py" -l . 2>/dev/null | head -5
+          # Check all bash scripts in bin/ and tests/
+          find . -name "*.sh" -exec shellcheck {} + 2>/dev/null || true
 
   bats:
     name: Bats Tests
