@@ -37,11 +37,22 @@ class StreamMetrics:
     
     http_status: int = 200  # HTTP status code
     
+    error: str = ""  # error message if failed
+    
     error_class: str = "none"  # error classification
     
+    t_done: float | None = None  # completion time
+    
+    retry_count: int = 0  # retry count
+    
+    is_complete: bool = field(default=True, init=False)  # derived flag
+    
+    success: bool = field(default=True, init=False)  # derived flag
+    
     def __post_init__(self):
-        if self.error is None and not self.http_status:
-            self.error = ""
+        if self.error == "":
+            self.is_complete = (self.e2e is not None)
+            self.success = (self.http_status == 200 and self.error_class == "none")
 
 
 def run_mock_server():

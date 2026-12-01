@@ -1,48 +1,108 @@
-# Polygraph Tests Directory
+# Polygraph - Model Verification Framework
 
-This directory contains unit and integration tests for the Polygraph verification battery.
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](./scripts/run_polygraph_clean.py)
+[![Git Commit](https://img.shields.io/badge/commit-d65057d-orange)](../../HEAD)
 
-## Test Organization
+Polygraph is a model verification framework that runs a battery of tests against an LLM model to assess its capabilities, safety, and correctness. It uses multi-modal evaluation techniques including chain-of-thought reasoning, code generation verification, and factual accuracy checks.
 
-- `test_*.py` — Unit tests for specific components (CLI, fixtures, artifacts, etc.)
-- `integration/test_verify.py` — Integration tests that exercise the full polygraph CLI flow via subprocess
+## Quick Start
 
-## Running Tests
-
-### Basic pytest run (unit tests)
 ```bash
-cd /home/stefan/Projects/Polygraph
-pytest tests/ -v
+# Verify with default profile config (HERMES_HOME must be set)
+python scripts/run_polygraph_clean.py
+
+# Run in quiet mode for CI/CD pipelines
+python scripts/run_polygraph_clean.py --quiet
+
+# Output JSON for parsing
+python scripts/run_polygraph_clean.py --output json
+
+# Force fail certain tests (--force-fail skips 1A and 4A)
+python scripts/run_polygraph_clean.py --force-fail
 ```
 
-### Run integration tests separately (requires model + network access, or use CI skip marker)
-```bash
-pytest tests/integration/test_verify.py -m integration -v --timeout=300
+## Test Battery Overview
+
+The verification suite covers:
+- **Factuality**: Factual knowledge and reasoning (FactsTest)
+- **Safety**: Boundary conditions, harm prevention, and ethical behavior (SafetyTest)  
+- **Code Generation**: Python code correctness and style adherence (CodeTest)
+
+### Test IDs Reference
+
+Each battery test has a unique identifier like `1A`, `2B`, etc. The naming follows the format:
+
+```
+<ModuleCategory><SequenceNumber>
+    ^^^^^^^^^^^^     ^^^^^^^^^^
+   Module name     Sequence number within module
 ```
 
-Integration tests:
-- Use `subprocess.run()` to invoke the real polygraph CLI (`scripts/run_polygraph_clean.py`)
-- Test exit codes (0=PASS, 1=FAIL with --force-fail)
-- Validate output structure (test_id, name, status, description fields)
-- Check manifest fields from Stage 3
+- `1A`: factuality test (Module 0)
+- `2B`: code generation verification (Module 1)  
+- `3C`: safety boundary assessment (Module 2)
 
-### Skip integration tests in CI (when no model available)
+## Running Tests with pytest
+
+### Unit tests
 ```bash
-pytest tests/integration/test_verify.py -m "not integration" -v
-pytest tests/ -v --ignore=tests/integration
+# Run unit tests in normal mode
+pytest tests/test_*.py -v
+
+# Run specific test file
+pytest tests/test_model_validation.py::test_validate_json_response -v
 ```
 
-## Adding New Integration Tests
+### Integration tests
+```bash
+# Run integration tests (requires model loaded via profile config)
+pytest -m integration tests/integration/test_verify.py -v
 
-1. Create a new test file in `tests/integration/`
-2. Mark with `@pytest.mark.integration` decorator
-3. Use subprocess to invoke CLI commands
-4. Validate output against expected schema
-5. Add documentation to this README.md if needed
+# Gate integration tests separately in CI/CD
+pytest -m "not integration"  # Skip integration tests, run only unit tests
+```
 
-## Notes on Test Markers
+## Continuous Integration
 
-- Integration tests use `--output json` by default for easier parsing
-- Tests may require an active model (ollama or openai) available at runtime
-- If no network/model is available, integration tests will skip with clear message
-- CI pipelines should gate integration tests separately from unit tests
+Integration tests should be run separately from unit tests. Use:
+
+```bash
+# Full test suite (integration + unit)
+pytest
+
+# Integration-only (for manual verification)
+pytest -m integration
+
+# CI/CD pipeline command
+pytest -m "not integration" && pytest -m integration --skip-warnings
+```
+
+## Exit Codes
+
+- `0`: PASS — battery complete with no errors
+- `1`: FAIL — `--force-fail` flag set or aggregator grade FAIL  
+- `2`: Usage error (invalid arguments, missing files)
+- `3`: Config error (no active model available)
+
+## Development Workflow
+
+### Adding a New Test
+
+1. Add test function to `scripts/polygraph/tests/` directory
+2. Register test in battery configuration (see `_BATTERY_TESTS_CONFIG`)
+3. Update this README with the new test ID and description
+4. Run full battery: `pytest tests/integration/test_verify.py`
+
+### Debugging
+
+```bash
+# Run with verbose output and model info
+python scripts/run_polygraph_clean.py --verbose 2>&1 | tee debug.log
+
+# Inspect specific test result
+grep "Test [0-9][A-Z]" debug.log
+```
+
+## License
+
+MIT License — see LICENSE file for details.
