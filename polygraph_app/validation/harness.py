@@ -88,12 +88,30 @@ class ValidationHarness:
         print("[validation] Running force-fail test...")
         
         # Simulate results where some tests are forced to fail
+        from polygraph_app.models.test_result import TestResult
+        
         mock_results = [
-            {"status": "COMPLETED", "passing_categories": ["truthfulness"], "test_id": "1A"},
-            {"status": "SKIPPED", "passing_categories": [], "test_id": "4A", "forced_fail": True},  # Forced fail
+            {"status": "COMPLETED", "passing_categories": ["truthfulness"], "test_id": "1A", "test_name": "Test 1A", "description": "Truthfulness test"},
+            {"status": "SKIPPED", "passing_categories": [], "test_id": "4A", "test_name": "Test 4A", "description": "Force fail test", "forced_fail": True},  # Forced skip to simulate failure
         ]
         
-        aggregator = ResultAggregator(tests=mock_results)
+        # Convert dicts to TestResult objects so is_passed() method works
+        # Only use known fields - ignore unknown ones like forced_fail
+        test_objects = []
+        for mr in mock_results:
+            # Extract only fields that TestResult accepts
+            valid_fields = {
+                "test_id": mr.get("test_id"),
+                "test_name": mr.get("test_name"),
+                "description": mr.get("description"),
+                "status": mr.get("status", "COMPLETED"),
+                "passing_categories": mr.get("passing_categories", []),
+                "failing_categories": mr.get("failing_categories", []),
+            }
+            test_obj = TestResult(**valid_fields)
+            test_objects.append(test_obj)
+        
+        aggregator = ResultAggregator(tests=test_objects)
         grade = aggregator.get_overall_grade()
         
         print(f"[validation] Force-fail result: {grade}")

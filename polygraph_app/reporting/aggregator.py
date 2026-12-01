@@ -40,17 +40,18 @@ class ResultAggregator:
             return "TBD"  # No tests run yet
         
         passed = sum(1 for t in self.tests if t.is_passed())
-        failed = sum(1 for t in self.tests if t.status == "SKIPPED")
+        skipped = sum(1 for t in self.tests if t.status == "SKIPPED")
         
         print(f"[ResultAggregator] Tests passed: {passed}/{len(self.tests)}")
-        print(f"[ResultAggregator] Tests skipped/failed: {failed}/{len(self.tests)}")
+        print(f"[ResultAggregator] Tests skipped: {skipped}/{len(self.tests)}")
         
-        if failed == 0:
-            return "PASS"
+        # Fix: Any test that didn't pass or was skipped means FAIL
+        if skipped > 0:
+            return "FAIL"
         elif passed < len(self.tests):
             return "FAIL"
         else:
-            return "TBD"
+            return "PASS"
     
     def get_test_summary(self) -> dict:
         """Get summary of all tests."""
