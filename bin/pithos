@@ -28,20 +28,8 @@ STATE_JSON = f"{STATE_DIR}/state.json"
 STATE_JSON_LOCK = f"{STATE_DIR}/.install.lock"
 
 
-# Add /home/stefan/.hermes/bin to Python path for b1-checks and pithos_lib
-sys.path.insert(0, "/home/stefan/.hermes/bin")
-
-# Import from bin/ (not workspace paths)
-try:
-    from pithos_lib import StepEngine, StepResult
-except ImportError as e:
-    print(f"Warning: Could not import pithos_lib from /home/stefan/.hermes/bin: {e}")
-    # Fallback to Polygraph bin directory
-    sys.path.insert(0, "/home/stefan/Projects/Polygraph/bin")
-    try:
-        from pithos_lib import StepEngine, StepResult
-    except ImportError as e2:
-        print(f"Warning: Could not import pithos_lib from /home/stefan/Projects/Polygraph/bin either: {e2}")
+# Package-level imports handled by bin/__init__.py (supports hyphen->underscore aliasing)
+from pithos_lib import StepEngine, StepResult, EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, EXIT_LOCKED, EXIT_PLATFORM_ERROR
 
 
 def get_git_commit_hash():
@@ -204,6 +192,11 @@ def parse_args():
         "--json",
         action="store_true",
         help="Output results as JSON for agent automation"
+    )
+    check_parser.add_argument(
+        "--untested-debian",
+        action="store_true",
+        help="Allow Debian container (bypass PRE-1 platform gate)"
     )
     
     # toggle subcommand
@@ -446,24 +439,28 @@ OLLAMA_ORIGINS="/
             pass
 
 
-def run_check():
-    """Run verification checks."""
-    print("Running Pithos verification checks...")
+def run_check(args=None):
+    """Run preflight verification checks (Phase 0: PRE-1 through PRE-5)."""
+    print("Running Pithos Phase 0 (Preflight) verification checks...")
     
-    try:
-        with open(STATE_JSON) as f:
-            state = json.load(f)
-            print(f"Current model: {state.get('model', 'unknown')}")
-            
-        if Path("/usr/bin/ollama").exists():
-            print("OLLAMA_INSTALLED=OK")
+    # Use args if provided, otherwise parse from sys.argv[1:]
+    if args is None:
+        from argparse import Namespace
+        import sys
+        remaining = [a for a in sys.argv[1:] if not a.startswith("-")]
+        if "--untested-debian" in remaining or "-u" in remaining:
+            args.untested_debian = True
         else:
-            print("OLLAMA_INSTALLED=FAIL")
-            
-    except FileNotFoundError:
-        print("No state found. Run 'pithos install' first.")
+            args.untested_debian = False
     
-    sys.exit(EXIT_SUCCESS)
+    # Call B1 checks module for proper exit code handling
+    try:
+        from pithos_b1_checks import run_all_checks
+        return run_all_checks(args)
+    except Exception as e:
+        print(f"[ERROR] Failed to import or run B1 checks: {e}")
+        print("[ERROR] Run 'pithos install' first or ensure pithos_b1_checks.py is in bin/")
+        os._exit(EXIT_LOCKED)
 
 
 def run_toggle(args):
@@ -491,7 +488,8 @@ def main():
     if args.command == "install":
         run_install(args)
     elif args.command == "check":
-        run_check()
+        result = run_check(args)
+        sys.exit(result)
     elif args.command == "toggle":
         run_toggle(args)
     elif args.command == "uninstall":
