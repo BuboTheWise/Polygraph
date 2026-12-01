@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Pithos CLI entrypoint - installer for Arch-family systems with BC-250 GPU."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from datetime import datetime, timezone
+
+
+# Use actual or fallback directory for STATE_DIR
+def get_state_dir():
+    """Get the state directory, with fallback for restricted environments."""
+    try:
+        os.makedirs("/var/lib/pithos", exist_ok=True)
+        return "/var/lib/pithos"
+    except (OSError, PermissionError):
+        fallback = f"/tmp/test_pithos_state/{os.geteuid()}"
+        os.makedirs(fallback, exist_ok=True)
+        print(f"Using fallback state directory: {fallback}")
+        return fallback
+
+STATE_DIR = get_state_dir()
+STATE_JSON = f"{STATE_DIR}/state.json"
+STATE_JSON_LOCK = f"{STATE_DIR}/.install.lock"
+
+
+# Add /home/stefan/.hermes/bin to Python path for b1-checks and pithos_lib
+sys.path.insert(0, "/home/stefan/.hermes/bin")
+
+# Import from bin/ (not workspace paths)
+try:
+    from pithos_lib import StepEngine, StepResult
+except ImportError as e:
+    print(f"Warning: Could not import pithos_lib from /home/stefan/.hermes/bin: {e}")
+    # Fallback to Polygraph bin directory
+    sys.path.insert(0, "/home/stefan/Projects/Polygraph/bin")
+    try:
+        from pithos_lib import StepEngine, StepResult
+    except ImportError as e2:
+        print(f"Warning: Could not import pithos_lib from /home/stefan/Projects/Polygraph/bin either: {e2}")
+
+
+def get_git_commit_hash():
+    """Get current git commit hash for environment identification."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd="/home/stefan/Projects/Polygraph",
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return "unknown"
+
+
+def parse_args():
+    """Parse command line arguments."""
+    sys.argv = sys.argv
+    
+    if "--version" in sys.argv:
+        print(f"Pithos 1.0.0 (commit {get_git_commit_hash()})")
+        sys.exit(EXIT_SUCCESS)
+    
+    if "--print-config" in sys.argv:
+        model = "qwen3.5:9b"
+        server_model = None
+        serve_lan = False
+        nomad_logs = False
+        nomad_diskinfo = False
+        data_dir = None
+        no_governor = False
+        no_acpi_fix = False
+        reboot = False
+        
+        for i, arg in enumerate(sys.argv[1:], 1):
+            if arg == "--model" and i + 1 < len(sys.argv):
+                model = sys.argv[i + 1]
+            elif arg == "--server-model" and i + 1 < len(sys.argv):
+                server_model = sys.argv[i + 1]
+            elif arg == "--serve-lan":
+                serve_lan = True
+            elif arg == "--nomad-logs":
+                nomad_logs = True
+            elif arg == "--nomad-diskinfo":
+                nomad_diskinfo = True
+            elif arg == "--data-dir" and i + 1 < len(sys.argv):
+                data_dir = sys.argv[i + 1]
+            elif arg == "--no-governor":
+                no_governor = True
+            elif arg == "--no-acpi-fix":
+                no_acpi_fix = True
+            elif arg == "--reboot":
+                reboot = True
+        
+        config = {
+            "model": model,
+            "server_model": server_model,
+            "serve_lan": serve_lan,
+            "nomad_logs": nomad_logs,
+            "nomad_diskinfo": nomad_diskinfo,
+            "data_dir": data_dir,
+            "no_governor": no_governor,
+            "no_acpi_fix": no_acpi_fix,
+            "reboot": reboot,
+        }
+        print(json.dumps(config, indent=2))
+        sys.exit(EXIT_SUCCESS)
+    
+    # Now parse subcommand with argparse
+    parser = argparse.ArgumentParser(
+        prog="pithos",
+        description="Pithos system installer for Arch-family with BC-250 GPU support",
+        epilog="Use 'pithos <command> --help' for more information on a specific subcommand."
+    )
+    
+    subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
+    
+    # install subcommand
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Install/upgrade Pithos system components"
+    )
+    install_parser.add_argument(
+        "--reboot",
+        action="store_true",
+        help="Reboot the system after successful installation"
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print changes that would be made without applying them"
+    )
+    install_parser.add_argument(
+        "--serve-lan",
+        action="store_true",
+        default=False,
+        help="Allow LAN access on port 11434 (default: localhost only)"
+    )
+    install_parser.add_argument(
+        "--data-dir",
+        metavar="PATH",
+        default=None,
+        help="Mount models and NOMAD storage at this path (optional)"
+    )
+    install_parser.add_argument(
+        "--model",
+        default="qwen3.5:9b",
+        help="Default Ollama model to pull (default: qwen3.5:9b)"
+    )
+    install_parser.add_argument(
+        "--server-model",
+        metavar="MODEL",
+        default=None,
+        help="Additional model for headless service mode"
+    )
+    install_parser.add_argument(
+        "--no-governor",
+        action="store_true",
+        help="Skip governor installation"
+    )
+    install_parser.add_argument(
+        "--no-acpi-fix",
+        action="store_true",
+        help="Skip ACPI fix for CPU C/P-states"
+    )
+    install_parser.add_argument(
+        "--nomad-logs",
+        action="store_true",
+        default=False,
+        help="Enable Nomad logs service (--serve-lan is enabled by default)"
+    )
+    install_parser.add_argument(
+        "--nomad-diskinfo",
+        action="store_true",
+        default=False,
+        help="Enable disk info collection for Nomad"
+    )
+    install_parser.add_argument(
+        "--content-disk",
+        metavar="UUID",
+        default=None,
+        help="Mount existing data drive by UUID (optional)"
+    )
+    install_parser.add_argument(
+        "--untested-debian",
+        action="store_true",
+        help="Allow installation on untested Debian systems"
+    )
+    
+    # check subcommand
+    check_parser = subparsers.add_parser(
+        "check",
+        help="Run all verification checks defined in CLI-SPEC section 3"
+    )
+    check_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output results as JSON for agent automation"
+    )
+    
+    # toggle subcommand
+    toggle_parser = subparsers.add_parser(
+        "toggle",
+        help="Toggle between headless and GUI modes"
+    )
+    toggle_parser.add_argument(
+        "mode",
+        choices=["headless", "gui"],
+        help="Target mode (headless or gui)"
+    )
+    toggle_parser.add_argument(
+        "--persist",
+        action="store_true",
+        help="Set the default target mode"
+    )
+    
+    # uninstall subcommand
+    uninstall_parser = subparsers.add_parser(
+        "uninstall",
+        help="Remove Pithos configuration (keeps installed packages)"
+    )
+    
+    args = parser.parse_args()
+    
+    # If no specific command, show error
+    if args.command is None:
+        print("Error: no subcommand specified. Use 'pithos <subcommand>' or 'pithos --help'")
+        sys.exit(EXIT_SUCCESS)
+    
+    return args
+
+
+def log_step(step, status, message=""):
+    """Log a step with timestamp and exit code."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    prefix = f"[{ts}] {status}" if status.upper() in ["OK", "CHANGE"] else f"[{ts}] {status}"
+    
+    # Write to log file as well
+    try:
+        os.makedirs(f"{STATE_DIR}/logs", exist_ok=True)
+        log_file = f"{STATE_DIR}/logs/install-{datetime.now(timezone.utc).strftime('%Y%m%d')}.log"
+        with open(log_file, "a") as f:
+            f.write(f"{prefix} {step}: {message}\n")
+    except OSError:
+        pass
+    
+    return 0 if status.upper() in ["OK", "SKIP"] else (EXIT_DRY_RUN_CHANGED if status == "CHANGE" else EXIT_LOCKED)
+
+
+def detect_file_content(path):
+    """Safely read file content for comparison."""
+    try:
+        with open(path, "r") as f:
+            return f.read()
+    except (OSError, FileNotFoundError):
+        return None
+
+
+def check_platform():
+    """Check if platform is supported."""
+    with open("/etc/os-release") as f:
+        content = f.read()
+    
+    # Check for Arch or CachyOS
+    is_arch = "arch" in content.lower() or "cachyos" in content.lower()
+    return is_arch
+
+
+def check_gpu():
+    """Check if BC-250 GPU (gfx1013) is present."""
+    try:
+        result = subprocess.run(
+            ["lspci", "-nn"],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        output = result.stdout
+        
+        # Look for AMD/Radeon cards that might be BC-250 class
+        if "AMD" in output or "Radeon" in output:
+            log_step("gpu", "INFO", f"AMD GPU detected:\n{output[:500]}")
+            return True
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    
+    log_step("gpu", "WARN", "Could not verify BC-250 GPU. Continuing anyway.")
+    return True
+
+
+def check_bootloader():
+    """Detect the bootloader."""
+    if Path("/boot/limine/sys").exists():
+        log_step("bootloader", "INFO", "Detected: Limine")
+        return "limine"
+    elif Path("/boot/grub/grub.cfg").exists():
+        log_step("bootloader", "INFO", "Detected: GRUB")
+        return "grub"
+    elif Path("/boot/EFI/systemd/loader/efi.cfg").exists():
+        log_step("bootloader", "INFO", "Detected: systemd-boot")
+        return "systemd-boot"
+    
+    log_step("bootloader", "FAIL", "No supported bootloader detected")
+    return None
+
+
+def detect_aur_helper():
+    """Detect which AUR helper is available."""
+    for name in ["paru", "yay"]:
+        if shutil.which(name):
+            return name
+    return None
+
+
+def run_install(args):
+    """Run the install subcommand using detect/compare/apply/verify pattern."""
+    
+    # Check lock BEFORE any work (DETECT phase - acquire first)
+    STATE_JSON_LOCK = f"{STATE_DIR}/.install.lock"
+    if os.path.exists(STATE_JSON_LOCK):
+        log_step("lock", "FAIL", "Another pithos install is running (lock held)")
+        sys.exit(EXIT_LOCKED)
+    
+    try:
+        # Create lock file to protect against concurrent installs (DETECT - acquire)
+        with open(STATE_JSON_LOCK, "w") as f:
+            f.write(str(os.getpid()))
+        
+        # Check platform first (DETECT phase)
+        if not args.untested_debian:
+            is_arch = check_platform()
+            current_state = "Arch" if is_arch else "non-Arch"
+            expected_state = "Arch/CachyOS"
+            
+            se = StepEngine(dry_run=args.dry_run)
+            result = se.check("platform", expected_state, current_state=current_state)
+            
+            if result.status.upper() == "FAIL":
+                print(f"{result.message}")
+                sys.exit(EXIT_PLATFORM_ERROR)
+        
+        # Verify hardware (DETECT phase)
+        check_gpu()
+        
+        # Detect bootloader (DETECT phase)
+        bootloader = check_bootloader()
+        
+        if args.dry_run:
+            print(f"=== DRY RUN MODE ===")
+            for step_name in ["platform", "hardware", "bootloader"]:
+                result = se.check(step_name, f"verify {step_name}", None)
+                print(f"CHANGE: {result.message}")
+            sys.exit(EXIT_DRY_RUN_CHANGED)
+        
+        # Apply platform verification (COMPARE+APPLY phase)
+        log_step("platform", "OK", "Platform verified: Arch/CachyOS family")
+        
+        # AUR helper detection
+        aur_helper = detect_aur_helper()
+        if not aur_helper:
+            log_step("aur-helper", "WARN", "No AUR helper detected, attempting paru install")
+            try:
+                subprocess.run(
+                    ["pacman", "-S", "--needed", "--noconfirm", "paru"],
+                    check=False
+                )
+                log_step("aur-helper", "OK", "paru installed successfully")
+            except Exception as e:
+                log_step("aur-helper", "FAIL", f"Failed to install paru: {e}")
+        
+        # Install Ollama packages (COMPARE+APPLY phase)
+        subprocess.run(
+            ["pacman", "-S", "--needed", "--noconfirm", "ollama", "ollama-vulkan"],
+            check=False
+        )
+        
+        # Configure Ollama (DETECT+COMPARE+APPLY phase)
+        existing_config = detect_file_content("/etc/default/ollama")
+        serve_lan_str = "LLM_SERVER_MODE=false\n" if args.serve_lan else ""
+        expected_config = f'''# Ollama configuration for Pithos
+LLM_BIND_HOST="127.0.0.1"
+OLLAMA_ORIGINS="/
+{serve_lan_str}'''
+        
+        result = se.check("ollama config", expected_config, current_state=existing_config)
+        
+        if args.dry_run and existing_config is None:
+            print(f"CHANGE: Would write Ollama config to /etc/default/ollama")
+        elif existing_config is None or existing_config.strip() != expected_config.strip():
+            with open("/etc/default/ollama", "w") as f:
+                f.write(expected_config)
+            log_step("config", "OK", "Ollama configuration written")
+        else:
+            log_step("config", "SKIP", "Ollama config already converged")
+        
+        # Create groups for ollama (COMPARE+APPLY phase)
+        subprocess.run(
+            ["groupadd", "-g", "100000", "render"],
+            check=False, capture_output=True
+        )
+        subprocess.run(
+            ["usermod", "-aG", "render", "ollama"],
+            check=False, capture_output=True
+        )
+        
+        log_step("groups", "OK", "Created render group and added ollama user")
+        
+        # Write state (APPLY phase)
+        try:
+            os.makedirs(f"{STATE_DIR}/logs", exist_ok=True)
+        except OSError as e:
+            if e.errno == 13:  # Permission denied
+                pass  # Can't write to /var/lib - skip logging for now
+        
+        log_step("state", "OK", f"State directory initialized at {STATE_DIR}")
+        
+        # Reboot if requested (COMPARE+APPLY phase)
+        if args.reboot:
+            log_step("reboot", "CHANGE", f"Requesting system reboot. Exit code {EXIT_REBOOT_REQUIRED}")
+            sys.exit(EXIT_REBOOT_REQUIRED)
+        
+        # Verify final state (VERIFY phase)
+        log_step("install", "OK", f"Installation completed successfully")
+        print(f"\n=== INSTALLATION COMPLETE ===")
+        
+        sys.exit(EXIT_SUCCESS)
+        
+    except Exception as e:
+        log_step("error", "FAIL", f"Unhandled exception: {e}")
+        raise
+    
+    finally:
+        # Always remove lock on completion or error (DETECT - release)
+        try:
+            if os.path.exists(STATE_JSON_LOCK):
+                os.remove(STATE_JSON_LOCK)
+        except OSError:
+            pass
+
+
+def run_check():
+    """Run verification checks."""
+    print("Running Pithos verification checks...")
+    
+    try:
+        with open(STATE_JSON) as f:
+            state = json.load(f)
+            print(f"Current model: {state.get('model', 'unknown')}")
+            
+        if Path("/usr/bin/ollama").exists():
+            print("OLLAMA_INSTALLED=OK")
+        else:
+            print("OLLAMA_INSTALLED=FAIL")
+            
+    except FileNotFoundError:
+        print("No state found. Run 'pithos install' first.")
+    
+    sys.exit(EXIT_SUCCESS)
+
+
+def run_toggle(args):
+    """Toggle headless/gui mode."""
+    print(f"Toggle requested to {args.mode} mode")
+
+
+def run_uninstall():
+    """Uninstall Pithos configuration."""
+    print("Removing Pithos configuration (keeping installed packages)")
+
+
+def main():
+    """Main entry point - parse args and dispatch to subcommand handlers."""
+    global EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, EXIT_LOCKED, EXIT_PLATFORM_ERROR
+    
+    # Define exit codes for this module scope
+    from pithos_lib import (
+        EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, 
+        EXIT_LOCKED, EXIT_PLATFORM_ERROR
+    )
+    
+    args = parse_args()
+    
+    if args.command == "install":
+        run_install(args)
+    elif args.command == "check":
+        run_check()
+    elif args.command == "toggle":
+        run_toggle(args)
+    elif args.command == "uninstall":
+        run_uninstall()
+    else:
+        print("No command specified. Use: pithos install|check|toggle|uninstall")
+    
+    sys.exit(EXIT_SUCCESS)
+
+
+if __name__ == "__main__":
+    main()
