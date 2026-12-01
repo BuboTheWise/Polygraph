@@ -69,3 +69,13 @@ class StepEngine:
 # Export these from this module
 __all__ = ['StepEngine', 'StepResult', 'EXIT_SUCCESS', 'EXIT_REBOOT_REQUIRED', 
            'EXIT_DRY_RUN_CHANGED', 'EXIT_LOCKED', 'EXIT_PLATFORM_ERROR', STATE_DIR, STATE_JSON]
+
+
+def import_b3_checks():
+    """Import B3 checks module (kernel param editor)."""
+    try:
+        from pithos_b3_checks import parse_params_env, detect_bootloader, run_apply, run_check
+        return True
+    except ImportError as e:
+        print(f"[B3] Failed to import pithos_b3_checks: {e}")
+        return False

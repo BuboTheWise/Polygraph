@@ -183,6 +183,22 @@ def parse_args():
         help="Allow installation on untested Debian systems"
     )
     
+    # B3 subcommand - kernel param editor
+    b3_parser = subparsers.add_parser(
+        "b3",
+        help="Kernel parameter editor (Limine/GRUB/systemd-boot from params.env)"
+    )
+    b3_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply parameters from params.env to bootloader configs"
+    )
+    b3_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify current kernel command line matches params.env"
+    )
+    
     # check subcommand
     check_parser = subparsers.add_parser(
         "check",
@@ -415,6 +431,24 @@ OLLAMA_ORIGINS="/
         
         log_step("state", "OK", f"State directory initialized at {STATE_DIR}")
         
+        # Run B3 checks (SYS-2, SYS-3, SYS-4)
+        import_pithos_lib()
+        if not import_b3_checks():
+            print("[B3] WARNING: Could not import b3_checks module")
+        
+        # Apply B3 if requested
+        if args.b3_apply:
+            from pithos_b3_checks import parse_params_env, detect_bootloader, run_apply
+            params = parse_params_env()
+            bootloader = detect_bootloader()
+            try:
+                run_apply(params, bootloader, dry_run=args.dry_run)
+                log_step("b3", "OK", f"Applied B3 kernel params via {bootloader}")
+            except Exception as e:
+                print(f"[B3] ERROR applying parameters: {e}")
+                log_step("b3", "FAIL", str(e))
+                raise
+        
         # Reboot if requested (COMPARE+APPLY phase)
         if args.reboot:
             log_step("reboot", "CHANGE", f"Requesting system reboot. Exit code {EXIT_REBOOT_REQUIRED}")
@@ -440,7 +474,8 @@ OLLAMA_ORIGINS="/
 
 
 def run_check(args=None):
-    """Run preflight verification checks (Phase 0: PRE-1 through PRE-5)."""
+    """Run preflight verification checks (Phase 0: PRE-1 through PRE-5)
+    and Phase B4 (SYS-6 TTM modprobe + tmpfiles)."""
     print("Running Pithos Phase 0 (Preflight) verification checks...")
     
     # Use args if provided, otherwise parse from sys.argv[1:]
@@ -456,11 +491,36 @@ def run_check(args=None):
     # Call B1 checks module for proper exit code handling
     try:
         from pithos_b1_checks import run_all_checks
-        return run_all_checks(args)
+        b1_result = run_all_checks(args)
     except Exception as e:
         print(f"[ERROR] Failed to import or run B1 checks: {e}")
         print("[ERROR] Run 'pithos install' first or ensure pithos_b1_checks.py is in bin/")
         os._exit(EXIT_LOCKED)
+    
+    # Run B4 checks (SYS-6: TTM modprobe + tmpfiles)
+    print("\nRunning Pithos Phase B4 (TTM modprobe + tmpfiles) checks...")
+    try:
+        from pithos_b4_checks import run_all_checks as run_b4_checks
+        b4_result = run_b4_checks(args)
+    except Exception as e:
+        print(f"[ERROR] Failed to import or run B4 checks: {e}")
+        b4_result = 4
+    
+    # Return the worse of the two results
+    if b1_result == 0 and b4_result == 0:
+        return 0
+    return 4
+
+
+def run_b4_check(args=None):
+    """Run only B4 checks (SYS-6 TTM modprobe + tmpfiles)."""
+    print("Running Pithos Phase B4 (TTM modprobe + tmpfiles) checks...")
+    try:
+        from pithos_b4_checks import run_all_checks
+        return run_all_checks(args)
+    except Exception as e:
+        print(f"[ERROR] Failed to import or run B4 checks: {e}")
+        return 4
 
 
 def run_toggle(args):
@@ -487,6 +547,9 @@ def main():
     
     if args.command == "install":
         run_install(args)
+    elif args.command == "b3":
+        from pithos_b3_checks import main as b3_main
+        b3_main()
     elif args.command == "check":
         result = run_check(args)
         sys.exit(result)
