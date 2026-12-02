@@ -37,7 +37,7 @@ def get_git_commit_hash():
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd="/home/stefan/Projects/Polygraph",
+            cwd=os.getcwd(),
             capture_output=True,
             text=True,
             timeout=10
@@ -245,8 +245,14 @@ def parse_args():
     b4_parser.add_argument(
         "--apply",
         action="store_true",
-        default=True,
-        help="Apply B4 configuration"
+        default=False,
+        help="Apply B4 configuration (read from repo etc/ files)"
+    )
+    b4_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Dry-run: print what would be checked"
     )
 
     # B5 subcommand - btrfs-aware swapfile installer (SYS-7)  
@@ -259,6 +265,32 @@ def parse_args():
         action="store_true",
         default=True,
         help="Apply B5 configuration: create /swap/swapfile and activate"
+    )
+
+    # D2 subcommand - model pulls (MOD-1 through MOD-6)
+    d2_parser = subparsers.add_parser(
+        "d2",
+        help="Model pulls: pull configured models and verify convergence"
+    )
+    d2_parser.add_argument(
+        "--model",
+        default="qwen3.5:9b",
+        help="Model to pull (default: qwen3.5:9b)"
+    )
+    d2_parser.add_argument(
+        "--server-model",
+        default=None,
+        help="Additional model for headless service mode"
+    )
+    d2_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Pull models"
+    )
+    d2_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Dry-run: print what would be done"
     )
 
     args = parser.parse_args()
@@ -481,7 +513,17 @@ OLLAMA_ORIGINS="/
         # Verify final state (VERIFY phase)
         log_step("install", "OK", f"Installation completed successfully")
         print(f"\n=== INSTALLATION COMPLETE ===")
-        
+
+        # Run D2 model pull checks (MOD-1 through MOD-6)
+        try:
+            from pithos_d2_checks import run_d2_apply
+            d2_args = argparse.Namespace(model=args.model, server_model=args.server_model)
+            d2_result = run_d2_apply(d2_args)
+            if d2_result != 0:
+                log_step("d2", "WARN", f"Model pull checks returned {d2_result}")
+        except Exception as e:
+            log_step("d2", "WARN", f"Could not run D2 model pulls: {e}")
+
         sys.exit(EXIT_SUCCESS)
         
     except Exception as e:
@@ -529,9 +571,20 @@ def run_check(args=None):
     except Exception as e:
         print(f"[ERROR] Failed to import or run B4 checks: {e}")
         b4_result = 4
-    
-    # Return the worse of the two results
-    if b1_result == 0 and b4_result == 0:
+
+    # Run D2 checks (Model pulls MOD-1 through MOD-6)
+    print("\nRunning Pithos Phase D2 (Model pulls) checks...")
+    try:
+        from pithos_d2_checks import run_all_checks as run_d2_checks
+        d2_result = run_d2_checks(args)
+        if d2_result != 0:
+            print(f"[D2] WARNING: Some model checks failed (exit code {d2_result})")
+    except Exception as e:
+        print(f"[ERROR] Failed to import or run D2 checks: {e}")
+        d2_result = 4
+
+    # Return the worst of all results (B1 worst | B4 worst | D2 worst)
+    if b1_result == 0 and b4_result == 0 and d2_result == 0:
         return 0
     return 4
 
@@ -585,23 +638,23 @@ def main():
         
         # Try to import run_b4_apply for apply mode (or just checks)
         try:
-            from pithos_b4_checks import run_all_checks, run_b4_apply
+            from pithos_b4_checks import run_all_checks, run_b4_apply, run_b4_dry_run
         except ImportError as e:
             print(f"[ERROR] Failed to import pithos_b4_checks: {e}")
             sys.exit(EXIT_PLATFORM_ERROR)
         
-        # Check if --apply flag is set (or default to apply)
-        apply = getattr(args, 'apply', True)
-        
-        if apply:
+        # Handle dry-run flag first (takes precedence over --apply)
+        if getattr(args, 'dry_run', False):
+            result = run_b4_dry_run(args)
+            sys.exit(result)
+        elif getattr(args, 'apply', False):
             result = run_b4_apply(args)
             sys.exit(result)
         else:
-            # Run checks only in dry-run/check mode
+            # Run checks only (when neither --apply nor --dry-run specified)
             result = run_all_checks(args)
             sys.exit(result)
 
-    # B5 - create /swap/swapfile and activate (SYS-7)  
     elif args.command == "b5":
         print("Pithos Phase B5: Swap >= 16 GiB disk-backed")
         
@@ -626,8 +679,25 @@ def main():
 
     elif args.command == "uninstall":
         run_uninstall()
+    # D2 - model pulls (MOD-1 through MOD-6)
+    elif args.command == "d2":
+        print("Pithos Phase D2: Model pulls")
+        try:
+            from pithos_d2_checks import run_d2_apply, run_d2_dry_run, run_all_checks
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_d2_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+        if getattr(args, 'dry_run', False):
+            result = run_d2_dry_run(args)
+            sys.exit(result)
+        elif getattr(args, 'apply', False):
+            result = run_d2_apply(args)
+            sys.exit(result)
+        else:
+            result = run_all_checks(args)
+            sys.exit(result)
     else:
-        print("No command specified. Use: pithos install|check|b3|b4|b5|toggle|uninstall")
+        print("No command specified. Use: pithos install|check|b3|b4|b5|toggle|uninstall|d2")
     
     sys.exit(EXIT_SUCCESS)
 
