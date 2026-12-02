@@ -79,3 +79,13 @@ def import_b3_checks():
     except ImportError as e:
         print(f"[B3] Failed to import pithos_b3_checks: {e}")
         return False
+
+
+def import_b5_checks():
+    """Import B5 checks module (btrfs-aware swapfile installer)."""
+    try:
+        from pithos_b5_checks import check_swap_exists, create_swap_directory, determine_swap_size, create_swap_file, activate_swap_file, add_swap_to_fstab, run_apply, run_check
+        return True
+    except ImportError as e:
+        print(f"[B5] Failed to import pithos_b5_checks: {e}")
+        return False
