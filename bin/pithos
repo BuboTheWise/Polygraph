@@ -237,6 +237,30 @@ def parse_args():
         help="Remove Pithos configuration (keeps installed packages)"
     )
     
+    # B4 subcommand - TTM modprobe + tmpfiles configuration (SYS-6)
+    b4_parser = subparsers.add_parser(
+        "b4",
+        help="TTM modprobe + tmpfiles configuration"
+    )
+    b4_parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=True,
+        help="Apply B4 configuration"
+    )
+
+    # B5 subcommand - btrfs-aware swapfile installer (SYS-7)  
+    b5_parser = subparsers.add_parser(
+        "b5",
+        help="btrfs-aware swapfile installer (>=16 GiB disk-backed)"
+    )
+    b5_parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=True,
+        help="Apply B5 configuration: create /swap/swapfile and activate"
+    )
+
     args = parser.parse_args()
     
     # If no specific command, show error
@@ -555,10 +579,55 @@ def main():
         sys.exit(result)
     elif args.command == "toggle":
         run_toggle(args)
+    # B4 - TTM modprobe + tmpfiles (SYS-6)
+    elif args.command == "b4":
+        print("Pithos Phase B4: TTM modprobe + tmpfiles")
+        
+        # Try to import run_b4_apply for apply mode (or just checks)
+        try:
+            from pithos_b4_checks import run_all_checks, run_b4_apply
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_b4_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+        
+        # Check if --apply flag is set (or default to apply)
+        apply = getattr(args, 'apply', True)
+        
+        if apply:
+            result = run_b4_apply(args)
+            sys.exit(result)
+        else:
+            # Run checks only in dry-run/check mode
+            result = run_all_checks(args)
+            sys.exit(result)
+
+    # B5 - create /swap/swapfile and activate (SYS-7)  
+    elif args.command == "b5":
+        print("Pithos Phase B5: Swap >= 16 GiB disk-backed")
+        
+        # Try to import run_b5_apply for apply mode
+        try:
+            from pithos_b5_checks import run_b5_apply
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_b5_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+        
+        # Check if --apply flag is set (or default to apply)
+        apply = getattr(args, 'apply', True)
+        
+        if apply:
+            result = run_b5_apply(args)
+            sys.exit(result)
+        else:
+            # Run checks only in dry-run/check mode
+            from pithos_b5_checks import run_all_checks
+            result = run_all_checks(args)
+            sys.exit(result)
+
     elif args.command == "uninstall":
         run_uninstall()
     else:
-        print("No command specified. Use: pithos install|check|toggle|uninstall")
+        print("No command specified. Use: pithos install|check|b3|b4|b5|toggle|uninstall")
     
     sys.exit(EXIT_SUCCESS)
 
