@@ -39,8 +39,11 @@ before_suite {
 }
 
 @test "OPSEC paths are repo-relative" {
-    # Check for hardcoded paths
-    assert_output --partial "relative paths"
+    # Check for hardcoded /home/<username> patterns (not just /home/stefan)
+    bin_result=$(grep -ci '/home/[a-z]\+' "$BIN" 2>/dev/null || echo 0)
+    lib_result=$(grep -ci '/home/[a-z]\+' "$LIB" 2>/dev/null || echo 0)
+    run_count=$((bin_result + lib_result))
+    assert_equal "$run_count" 0 "Found hardcoded /home/username paths in binaries or library"
 }
 
 # Fill remaining 7 @test blocks as needed based on E5 criteria
