@@ -41,7 +41,8 @@ jobs:
           test_dir=".github/workflows/tests"
           if [ -d "$test_dir" ]; then
             cd "$test_dir"
-            bats *.bat || true
+            # E5 and B2 bats suites with generic OPSEC path assertions
+            bats *.bats || true
           else
             echo "No bats tests found or tests directory doesn't exist"
             echo "[SKIP] Bats harness not present yet"
