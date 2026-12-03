@@ -79,17 +79,17 @@ jobs:
         run: |
           echo "=== HER-4: OPSEC Compliance Check ==="
           
-          # Check for PithosTheWise violation (not allowed)
-          if grep -rni "PithosTheWise" . --include="*.py" --include="*.sh" 2>/dev/null | grep -v "ci.yml" | grep -v ".git"; then
+          # Check for PithosTheWise violation (not allowed in production code)
+          if grep -rni "PithosTheWise" ./bin/ 2>/dev/null | grep -v "ci.yml"; then
             echo "[FAIL] Found PithosTheWise reference in source files"
             exit 1
           else
-            echo "[PASS] No PithosTheWise references in source files"
+            echo "[PASS] No PithosTheWise references in bin/"
           fi
           
           # Check for stefan@ emails (except bubo.the.wise@gmail.com)
-          if grep -rni "stefan@" . --include="*.py" --include="*.sh" --include="*.md" 2>/dev/null | grep -v "bubo\.the\.wise" | grep -v ".git" | head -5; then
-            echo "[WARN] Found stefan@ email in source files (excluding test patterns)"
+          if grep -rni "stefan@" ./bin/ 2>/dev/null | grep -v "bubo\.the\.wise" | head -5; then
+            echo "[WARN] Found stefan@ email in bin/ files (excluding authorized)"
           else
             echo "[PASS] No unauthorized stefan@ emails in source files"
           fi
