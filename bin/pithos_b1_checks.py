@@ -237,7 +237,7 @@ def check_uma_and_secureboot() -> dict:
     }
 
 
-def run_all_checks(args):
+def run_all_checks(args=None):
     """Run all B1 checks and print results."""
     print("=" * 60)
     print("PITHOS PREFLIGHT CHECK (Phase 0)")
@@ -309,7 +309,7 @@ def run_all_checks(args):
     print()
     print("=" * 60)
     
-    if not una_secureboot_info["warnings"]:
+    if not uma_secureboot_info["warnings"]:
         status = "PASS" if all_checks_passed else "FAIL"
         print(f"PREFLIGHT CHECK COMPLETE - Phase 0: {status}")
     else:

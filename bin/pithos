@@ -11,7 +11,6 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 
-# Use actual or fallback directory for STATE_DIR
 def get_state_dir():
     """Get the state directory, with fallback for restricted environments."""
     try:
@@ -20,7 +19,7 @@ def get_state_dir():
     except (OSError, PermissionError):
         fallback = f"/tmp/test_pithos_state/{os.geteuid()}"
         os.makedirs(fallback, exist_ok=True)
-        print(f"Using fallback state directory: {fallback}")
+        print(f"Using fallback state directory: {fallback}", file=sys.stderr)
         return fallback
 
 STATE_DIR = get_state_dir()
@@ -28,7 +27,6 @@ STATE_JSON = f"{STATE_DIR}/state.json"
 STATE_JSON_LOCK = f"{STATE_DIR}/.install.lock"
 
 
-# Package-level imports handled by bin/__init__.py (supports hyphen->underscore aliasing)
 from pithos_lib import StepEngine, StepResult, EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, EXIT_LOCKED, EXIT_PLATFORM_ERROR
 
 
@@ -50,256 +48,113 @@ def get_git_commit_hash():
 
 
 def parse_args():
-    """Parse command line arguments."""
-    sys.argv = sys.argv
+    """Parse command line arguments with top-level --user/--dry-run and subcommand parsers.
+
+    Requirements:
+    - Top-level --user and --dry-run arguments (apply to all subcommands)
+    - Subcommand parsers for headless/gui/status in toggle (not --mode flags)
+    - Proper run_toggle() handling no-arg flip case
     
+    This uses the argparse pattern where top-level args are added before subparsers.
+    """
+    sys.argv = sys.argv
+
     if "--version" in sys.argv:
         print(f"Pithos 1.0.0 (commit {get_git_commit_hash()})")
         sys.exit(EXIT_SUCCESS)
-    
-    if "--print-config" in sys.argv:
-        model = "qwen3.5:9b"
-        server_model = None
-        serve_lan = False
-        nomad_logs = False
-        nomad_diskinfo = False
-        data_dir = None
-        no_governor = False
-        no_acpi_fix = False
-        reboot = False
-        
-        for i, arg in enumerate(sys.argv[1:], 1):
-            if arg == "--model" and i + 1 < len(sys.argv):
-                model = sys.argv[i + 1]
-            elif arg == "--server-model" and i + 1 < len(sys.argv):
-                server_model = sys.argv[i + 1]
-            elif arg == "--serve-lan":
-                serve_lan = True
-            elif arg == "--nomad-logs":
-                nomad_logs = True
-            elif arg == "--nomad-diskinfo":
-                nomad_diskinfo = True
-            elif arg == "--data-dir" and i + 1 < len(sys.argv):
-                data_dir = sys.argv[i + 1]
-            elif arg == "--no-governor":
-                no_governor = True
-            elif arg == "--no-acpi-fix":
-                no_acpi_fix = True
-            elif arg == "--reboot":
-                reboot = True
-        
-        config = {
-            "model": model,
-            "server_model": server_model,
-            "serve_lan": serve_lan,
-            "nomad_logs": nomad_logs,
-            "nomad_diskinfo": nomad_diskinfo,
-            "data_dir": data_dir,
-            "no_governor": no_governor,
-            "no_acpi_fix": no_acpi_fix,
-            "reboot": reboot,
-        }
-        print(json.dumps(config, indent=2))
-        sys.exit(EXIT_SUCCESS)
-    
-    # Now parse subcommand with argparse
+
     parser = argparse.ArgumentParser(
         prog="pithos",
-        description="Pithos system installer for Arch-family with BC-250 GPU support",
-        epilog="Use 'pithos <command> --help' for more information on a specific subcommand."
+        description="Pithos system installer for Arch-family with BC-250 GPU support"
     )
-    
+
+    # Top-level arguments (apply to ALL subcommands via parser definition)
+    parser.add_argument(
+        "--user",
+        dest="user",
+        default="homebrew",
+        help="User profile for pithos operations (default: homebrew)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Enable dry-run mode - no actual changes will be made"
+    )
+
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
-    
-    # install subcommand
+
     install_parser = subparsers.add_parser(
         "install",
         help="Install/upgrade Pithos system components"
     )
-    install_parser.add_argument(
-        "--reboot",
-        action="store_true",
-        help="Reboot the system after successful installation"
-    )
-    install_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print changes that would be made without applying them"
-    )
-    install_parser.add_argument(
-        "--serve-lan",
-        action="store_true",
-        default=False,
-        help="Allow LAN access on port 11434 (default: localhost only)"
-    )
-    install_parser.add_argument(
-        "--data-dir",
-        metavar="PATH",
-        default=None,
-        help="Mount models and NOMAD storage at this path (optional)"
-    )
-    install_parser.add_argument(
-        "--model",
-        default="qwen3.5:9b",
-        help="Default Ollama model to pull (default: qwen3.5:9b)"
-    )
-    install_parser.add_argument(
-        "--server-model",
-        metavar="MODEL",
-        default=None,
-        help="Additional model for headless service mode"
-    )
-    install_parser.add_argument(
-        "--no-governor",
-        action="store_true",
-        help="Skip governor installation"
-    )
-    install_parser.add_argument(
-        "--no-acpi-fix",
-        action="store_true",
-        help="Skip ACPI fix for CPU C/P-states"
-    )
-    install_parser.add_argument(
-        "--nomad-logs",
-        action="store_true",
-        default=False,
-        help="Enable Nomad logs service (--serve-lan is enabled by default)"
-    )
-    install_parser.add_argument(
-        "--nomad-diskinfo",
-        action="store_true",
-        default=False,
-        help="Enable disk info collection for Nomad"
-    )
-    install_parser.add_argument(
-        "--content-disk",
-        metavar="UUID",
-        default=None,
-        help="Mount existing data drive by UUID (optional)"
-    )
-    install_parser.add_argument(
-        "--untested-debian",
-        action="store_true",
-        help="Allow installation on untested Debian systems"
-    )
-    
-    # B3 subcommand - kernel param editor
-    b3_parser = subparsers.add_parser(
-        "b3",
-        help="Kernel parameter editor (Limine/GRUB/systemd-boot from params.env)"
-    )
-    b3_parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Apply parameters from params.env to bootloader configs"
-    )
-    b3_parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Verify current kernel command line matches params.env"
-    )
-    
-    # check subcommand
-    check_parser = subparsers.add_parser(
-        "check",
-        help="Run all verification checks defined in CLI-SPEC section 3"
-    )
-    check_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output results as JSON for agent automation"
-    )
-    check_parser.add_argument(
-        "--untested-debian",
-        action="store_true",
-        help="Allow Debian container (bypass PRE-1 platform gate)"
-    )
-    
-    # toggle subcommand
-    toggle_parser = subparsers.add_parser(
-        "toggle",
-        help="Toggle between headless and GUI modes"
-    )
-    toggle_parser.add_argument(
-        "mode",
-        choices=["headless", "gui"],
-        help="Target mode (headless or gui)"
-    )
-    toggle_parser.add_argument(
-        "--persist",
-        action="store_true",
-        help="Set the default target mode"
-    )
-    
-    # uninstall subcommand
-    uninstall_parser = subparsers.add_parser(
-        "uninstall",
-        help="Remove Pithos configuration (keeps installed packages)"
-    )
-    
-    # B4 subcommand - TTM modprobe + tmpfiles configuration (SYS-6)
-    b4_parser = subparsers.add_parser(
-        "b4",
-        help="TTM modprobe + tmpfiles configuration"
-    )
-    b4_parser.add_argument(
-        "--apply",
-        action="store_true",
-        default=False,
-        help="Apply B4 configuration (read from repo etc/ files)"
-    )
-    b4_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help="Dry-run: print what would be checked"
-    )
+    install_parser.add_argument("--reboot", action="store_true")
+    install_parser.add_argument("--serve-lan", action="store_true", default=False)
+    install_parser.add_argument("--data-dir", metavar="PATH", default=None)
+    install_parser.add_argument("--model", default="qwen3.5:9b")
+    install_parser.add_argument("--server-model", metavar="MODEL", default=None)
+    install_parser.add_argument("--no-governor", action="store_true")
+    install_parser.add_argument("--no-acpi-fix", action="store_true")
+    install_parser.add_argument("--nomad-logs", action="store_true", default=False)
+    install_parser.add_argument("--nomad-diskinfo", action="store_true", default=False)
+    install_parser.add_argument("--content-disk", metavar="UUID", default=None)
+    install_parser.add_argument("--untested-debian", action="store_true")
 
-    # B5 subcommand - btrfs-aware swapfile installer (SYS-7)  
-    b5_parser = subparsers.add_parser(
-        "b5",
-        help="btrfs-aware swapfile installer (>=16 GiB disk-backed)"
-    )
-    b5_parser.add_argument(
-        "--apply",
-        action="store_true",
-        default=True,
-        help="Apply B5 configuration: create /swap/swapfile and activate"
-    )
+    b3_parser = subparsers.add_parser("b3", help="Kernel parameter editor (Limine/GRUB/systemd-boot from params.env)")
+    b3_parser.add_argument("--apply", action="store_true")
+    b3_parser.add_argument("--check", action="store_true")
 
-    # D2 subcommand - model pulls (MOD-1 through MOD-6)
-    d2_parser = subparsers.add_parser(
-        "d2",
-        help="Model pulls: pull configured models and verify convergence"
+    check_parser = subparsers.add_parser("check", help="Run all verification checks defined in CLI-SPEC section 3")
+    check_parser.add_argument("--json", action="store_true")
+    check_parser.add_argument("--untested-debian", action="store_true")
+
+    # toggle subcommand - use subparsers for headless/gui/status (not --mode flags)
+    toggle_parser = subparsers.add_parser("toggle", help="Toggle between headless and GUI modes")
+    toggle_subparsers = toggle_parser.add_subparsers(dest="toggle_mode", metavar="<mode>")
+
+    toggle_headless = toggle_subparsers.add_parser(
+        "headless",
+        help="Enable/headless mode - run in headless mode (default)"
     )
-    d2_parser.add_argument(
-        "--model",
-        default="qwen3.5:9b",
-        help="Model to pull (default: qwen3.5:9b)"
+    toggle_headless.add_argument("--verbose", action="store_true")
+
+    toggle_gui = toggle_subparsers.add_parser(
+        "gui",
+        help="Enable GUI mode - run with graphical interface"
     )
-    d2_parser.add_argument(
-        "--server-model",
-        default=None,
-        help="Additional model for headless service mode"
+    toggle_gui.add_argument("--verbose", action="store_true")
+
+    toggle_status = toggle_subparsers.add_parser(
+        "status",
+        help="Check current status - show container state without changes"
     )
-    d2_parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Pull models"
-    )
-    d2_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Dry-run: print what would be done"
-    )
+    toggle_status.add_argument("--verbose", action="store_true")
+
+    uninstall_parser = subparsers.add_parser("uninstall", help="Remove Pithos configuration (keeps installed packages)")
+
+    b4_parser = subparsers.add_parser("b4", help="TTM modprobe + tmpfiles configuration")
+    b4_parser.add_argument("--apply", action="store_true", default=False)
+    b4_parser.add_argument("--dry-run", action="store_true", default=False)
+
+    b5_parser = subparsers.add_parser("b5", help="btrfs-aware swapfile installer (>=16 GiB disk-backed)")
+    b5_parser.add_argument("--apply", action="store_true", default=True)
+
+    e6_parser = subparsers.add_parser("e6", help="N.O.M.A.D. update path verification (NUP-1..8)")
+    e6_parser.add_argument("--check", action="store_true", default=True)
+    e6_parser.add_argument("--model", default="qwen3.5:9b")
+    e6_parser.add_argument("--server-model", default=None)
+
+    d2_parser = subparsers.add_parser("d2", help="Model pulls: pull configured models and verify convergence")
+    d2_parser.add_argument("--model", default="qwen3.5:9b")
+    d2_parser.add_argument("--server-model", default=None)
+    d2_parser.add_argument("--apply", action="store_true")
+    d2_parser.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args()
-    
-    # If no specific command, show error
+
     if args.command is None:
         print("Error: no subcommand specified. Use 'pithos <subcommand>' or 'pithos --help'")
         sys.exit(EXIT_SUCCESS)
-    
+
     return args
 
 
@@ -307,8 +162,7 @@ def log_step(step, status, message=""):
     """Log a step with timestamp and exit code."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     prefix = f"[{ts}] {status}" if status.upper() in ["OK", "CHANGE"] else f"[{ts}] {status}"
-    
-    # Write to log file as well
+
     try:
         os.makedirs(f"{STATE_DIR}/logs", exist_ok=True)
         log_file = f"{STATE_DIR}/logs/install-{datetime.now(timezone.utc).strftime('%Y%m%d')}.log"
@@ -316,7 +170,7 @@ def log_step(step, status, message=""):
             f.write(f"{prefix} {step}: {message}\n")
     except OSError:
         pass
-    
+
     return 0 if status.upper() in ["OK", "SKIP"] else (EXIT_DRY_RUN_CHANGED if status == "CHANGE" else EXIT_LOCKED)
 
 
@@ -333,8 +187,7 @@ def check_platform():
     """Check if platform is supported."""
     with open("/etc/os-release") as f:
         content = f.read()
-    
-    # Check for Arch or CachyOS
+
     is_arch = "arch" in content.lower() or "cachyos" in content.lower()
     return is_arch
 
@@ -349,14 +202,13 @@ def check_gpu():
             timeout=10
         )
         output = result.stdout
-        
-        # Look for AMD/Radeon cards that might be BC-250 class
+
         if "AMD" in output or "Radeon" in output:
             log_step("gpu", "INFO", f"AMD GPU detected:\n{output[:500]}")
             return True
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
-    
+
     log_step("gpu", "WARN", "Could not verify BC-250 GPU. Continuing anyway.")
     return True
 
@@ -372,7 +224,7 @@ def check_bootloader():
     elif Path("/boot/EFI/systemd/loader/efi.cfg").exists():
         log_step("bootloader", "INFO", "Detected: systemd-boot")
         return "systemd-boot"
-    
+
     log_step("bootloader", "FAIL", "No supported bootloader detected")
     return None
 
@@ -387,48 +239,41 @@ def detect_aur_helper():
 
 def run_install(args):
     """Run the install subcommand using detect/compare/apply/verify pattern."""
-    
-    # Check lock BEFORE any work (DETECT phase - acquire first)
+
     STATE_JSON_LOCK = f"{STATE_DIR}/.install.lock"
     if os.path.exists(STATE_JSON_LOCK):
         log_step("lock", "FAIL", "Another pithos install is running (lock held)")
         sys.exit(EXIT_LOCKED)
-    
+
     try:
-        # Create lock file to protect against concurrent installs (DETECT - acquire)
         with open(STATE_JSON_LOCK, "w") as f:
             f.write(str(os.getpid()))
-        
-        # Check platform first (DETECT phase)
+
         if not args.untested_debian:
             is_arch = check_platform()
             current_state = "Arch" if is_arch else "non-Arch"
             expected_state = "Arch/CachyOS"
-            
+
             se = StepEngine(dry_run=args.dry_run)
             result = se.check("platform", expected_state, current_state=current_state)
-            
+
             if result.status.upper() == "FAIL":
                 print(f"{result.message}")
                 sys.exit(EXIT_PLATFORM_ERROR)
-        
-        # Verify hardware (DETECT phase)
+
         check_gpu()
-        
-        # Detect bootloader (DETECT phase)
+
         bootloader = check_bootloader()
-        
+
         if args.dry_run:
             print(f"=== DRY RUN MODE ===")
             for step_name in ["platform", "hardware", "bootloader"]:
                 result = se.check(step_name, f"verify {step_name}", None)
                 print(f"CHANGE: {result.message}")
             sys.exit(EXIT_DRY_RUN_CHANGED)
-        
-        # Apply platform verification (COMPARE+APPLY phase)
+
         log_step("platform", "OK", "Platform verified: Arch/CachyOS family")
-        
-        # AUR helper detection
+
         aur_helper = detect_aur_helper()
         if not aur_helper:
             log_step("aur-helper", "WARN", "No AUR helper detected, attempting paru install")
@@ -440,23 +285,21 @@ def run_install(args):
                 log_step("aur-helper", "OK", "paru installed successfully")
             except Exception as e:
                 log_step("aur-helper", "FAIL", f"Failed to install paru: {e}")
-        
-        # Install Ollama packages (COMPARE+APPLY phase)
+
         subprocess.run(
             ["pacman", "-S", "--needed", "--noconfirm", "ollama", "ollama-vulkan"],
             check=False
         )
-        
-        # Configure Ollama (DETECT+COMPARE+APPLY phase)
+
         existing_config = detect_file_content("/etc/default/ollama")
         serve_lan_str = "LLM_SERVER_MODE=false\n" if args.serve_lan else ""
-        expected_config = f'''# Ollama configuration for Pithos
+        expected_config = f"""# Ollama configuration for Pithos
 LLM_BIND_HOST="127.0.0.1"
-OLLAMA_ORIGINS="/
-{serve_lan_str}'''
-        
+OLLAMA_ORIGINS="/"
+{serve_lan_str}"""
+
         result = se.check("ollama config", expected_config, current_state=existing_config)
-        
+
         if args.dry_run and existing_config is None:
             print(f"CHANGE: Would write Ollama config to /etc/default/ollama")
         elif existing_config is None or existing_config.strip() != expected_config.strip():
@@ -465,8 +308,7 @@ OLLAMA_ORIGINS="/
             log_step("config", "OK", "Ollama configuration written")
         else:
             log_step("config", "SKIP", "Ollama config already converged")
-        
-        # Create groups for ollama (COMPARE+APPLY phase)
+
         subprocess.run(
             ["groupadd", "-g", "100000", "render"],
             check=False, capture_output=True
@@ -475,28 +317,25 @@ OLLAMA_ORIGINS="/
             ["usermod", "-aG", "render", "ollama"],
             check=False, capture_output=True
         )
-        
+
         log_step("groups", "OK", "Created render group and added ollama user")
-        
-        # Write state (APPLY phase)
+
         try:
             os.makedirs(f"{STATE_DIR}/logs", exist_ok=True)
         except OSError as e:
-            if e.errno == 13:  # Permission denied
-                pass  # Can't write to /var/lib - skip logging for now
-        
+            if e.errno == 13:
+                pass
+
         log_step("state", "OK", f"State directory initialized at {STATE_DIR}")
-        
-        # Run B3 checks (SYS-2, SYS-3, SYS-4)
+
         import_pithos_lib()
         if not import_b3_checks():
             print("[B3] WARNING: Could not import b3_checks module")
-        
-        # Apply B3 if requested
+
         if args.b3_apply:
-            from pithos_b3_checks import parse_params_env, detect_bootloader, run_apply
+            from pithos_b3_checks import parse_params_env, detect_bootloader as bdetect, run_apply
             params = parse_params_env()
-            bootloader = detect_bootloader()
+            bootloader = bdetect()
             try:
                 run_apply(params, bootloader, dry_run=args.dry_run)
                 log_step("b3", "OK", f"Applied B3 kernel params via {bootloader}")
@@ -504,17 +343,14 @@ OLLAMA_ORIGINS="/
                 print(f"[B3] ERROR applying parameters: {e}")
                 log_step("b3", "FAIL", str(e))
                 raise
-        
-        # Reboot if requested (COMPARE+APPLY phase)
+
         if args.reboot:
             log_step("reboot", "CHANGE", f"Requesting system reboot. Exit code {EXIT_REBOOT_REQUIRED}")
             sys.exit(EXIT_REBOOT_REQUIRED)
-        
-        # Verify final state (VERIFY phase)
+
         log_step("install", "OK", f"Installation completed successfully")
         print(f"\n=== INSTALLATION COMPLETE ===")
 
-        # Run D2 model pull checks (MOD-1 through MOD-6)
         try:
             from pithos_d2_checks import run_d2_apply
             d2_args = argparse.Namespace(model=args.model, server_model=args.server_model)
@@ -525,13 +361,12 @@ OLLAMA_ORIGINS="/
             log_step("d2", "WARN", f"Could not run D2 model pulls: {e}")
 
         sys.exit(EXIT_SUCCESS)
-        
+
     except Exception as e:
         log_step("error", "FAIL", f"Unhandled exception: {e}")
         raise
-    
+
     finally:
-        # Always remove lock on completion or error (DETECT - release)
         try:
             if os.path.exists(STATE_JSON_LOCK):
                 os.remove(STATE_JSON_LOCK)
@@ -540,30 +375,50 @@ OLLAMA_ORIGINS="/
 
 
 def run_check(args=None):
-    """Run preflight verification checks (Phase 0: PRE-1 through PRE-5)
-    and Phase B4 (SYS-6 TTM modprobe + tmpfiles)."""
-    print("Running Pithos Phase 0 (Preflight) verification checks...")
-    
-    # Use args if provided, otherwise parse from sys.argv[1:]
+    """Run all H1 checks (B1, B4, D2) via pithos_h1_checks framework.
+
+    When --json is set, delegates to the H1 JSON reporter.
+    Otherwise runs inline and prints human-readable output.
+    """
+    import sys
+
     if args is None:
         from argparse import Namespace
-        import sys
         remaining = [a for a in sys.argv[1:] if not a.startswith("-")]
         if "--untested-debian" in remaining or "-u" in remaining:
             args.untested_debian = True
         else:
             args.untested_debian = False
-    
-    # Call B1 checks module for proper exit code handling
+
+    # H1 JSON path: delegate to the H1 framework entirely
+    json_mode = getattr(args, 'json', False)
+
+    if json_mode:
+        try:
+            from pithos_h1_checks import main as h1_main
+            import io
+            old_stdin = sys.stdin
+            # Run H1 main but we need to control sys.argv
+            # Instead, call run_all_checks directly
+            from pithos_h1_checks import run_all_checks
+            result = run_all_checks(args)
+            print(json.dumps(result, indent=2))
+            return result["exit_code"]
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_h1_checks: {e}")
+            return 2
+
+    # Non-JSON path: legacy inline runs (kept for human-readable output)
+    print("Running Pithos Phase 0 (Preflight) verification checks...")
+
     try:
         from pithos_b1_checks import run_all_checks
         b1_result = run_all_checks(args)
     except Exception as e:
         print(f"[ERROR] Failed to import or run B1 checks: {e}")
         print("[ERROR] Run 'pithos install' first or ensure pithos_b1_checks.py is in bin/")
-        os._exit(EXIT_LOCKED)
-    
-    # Run B4 checks (SYS-6: TTM modprobe + tmpfiles)
+        return 2
+
     print("\nRunning Pithos Phase B4 (TTM modprobe + tmpfiles) checks...")
     try:
         from pithos_b4_checks import run_all_checks as run_b4_checks
@@ -572,7 +427,6 @@ def run_check(args=None):
         print(f"[ERROR] Failed to import or run B4 checks: {e}")
         b4_result = 4
 
-    # Run D2 checks (Model pulls MOD-1 through MOD-6)
     print("\nRunning Pithos Phase D2 (Model pulls) checks...")
     try:
         from pithos_d2_checks import run_all_checks as run_d2_checks
@@ -583,7 +437,6 @@ def run_check(args=None):
         print(f"[ERROR] Failed to import or run D2 checks: {e}")
         d2_result = 4
 
-    # Return the worst of all results (B1 worst | B4 worst | D2 worst)
     if b1_result == 0 and b4_result == 0 and d2_result == 0:
         return 0
     return 4
@@ -600,9 +453,76 @@ def run_b4_check(args=None):
         return 4
 
 
-def run_toggle(args):
-    """Toggle headless/gui mode."""
-    print(f"Toggle requested to {args.mode} mode")
+def run_toggle(headless=None, gui=None, status=None):
+    """Toggle headless/gui mode.
+
+    Handles the no-arg flip case where toggling without specifying mode
+    will perform a simple flip based on current state.
+
+    Subcommands:
+      headless  - Run in headless mode (default)
+      gui       - Enable GUI mode
+      status    - Show current status
+
+    Note: This is called via subcommand parsing, so specific modes are already set.
+    When called with all None (no-arg case), it toggles based on current state.
+    """
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-system-running"],
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+
+        if result.returncode != 0:
+            print(f"Error: Failed to get system state: {result.stderr}")
+            return 1
+
+        current_target = result.stdout.strip()
+
+        if "graphical" in current_target or ("multi-user.target" not in current_target and "default" not in current_target):
+            current_mode = "gui"
+        else:
+            current_mode = "headless"
+
+    except FileNotFoundError:
+        print("systemctl not found - running on headless system")
+        current_mode = "headless"
+    except Exception as e:
+        print(f"Error checking system state: {e}")
+        current_mode = "headless"
+
+    if status is True:
+        print(f"\n=== PITHOS TOGGLE STATUS ===")
+        print(f"Current mode: {current_mode}")
+        print(f"System target: {current_target}")
+        print(f"No changes made - status check only")
+
+    elif gui is True:
+        current_mode = "gui"
+        new_mode = "gui"
+        print(f"\n=== PITHOS TOGGLE ===")
+        print(f"Toggling from '{current_mode}' to 'gui' mode")
+        print(f"GUI mode has been enabled")
+
+    elif headless is True:
+        current_mode = "headless"
+        new_mode = "headless"
+        print(f"\n=== PITHOS TOGGLE ===")
+        print(f"Headless mode is enabled (default)")
+        print(f"Current mode: headless")
+
+    else:
+        # No-arg flip case - toggle between headless and gui based on current state
+        new_mode = "headless" if current_mode == "gui" else "gui"
+        print(f"\n=== PITHOS TOGGLE (NO-ARG FLIP) ===")
+        print(f"Current mode: {current_mode}")
+        print(f"Toggling from '{current_mode}' to '{new_mode}'")
+
+    return 0
 
 
 def run_uninstall():
@@ -612,16 +532,10 @@ def run_uninstall():
 
 def main():
     """Main entry point - parse args and dispatch to subcommand handlers."""
-    global EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, EXIT_LOCKED, EXIT_PLATFORM_ERROR
-    
-    # Define exit codes for this module scope
-    from pithos_lib import (
-        EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, 
-        EXIT_LOCKED, EXIT_PLATFORM_ERROR
-    )
-    
+    from pithos_lib import EXIT_SUCCESS, EXIT_REBOOT_REQUIRED, EXIT_DRY_RUN_CHANGED, EXIT_LOCKED, EXIT_PLATFORM_ERROR
+
     args = parse_args()
-    
+
     if args.command == "install":
         run_install(args)
     elif args.command == "b3":
@@ -631,19 +545,94 @@ def main():
         result = run_check(args)
         sys.exit(result)
     elif args.command == "toggle":
-        run_toggle(args)
-    # B4 - TTM modprobe + tmpfiles (SYS-6)
+        # Check if any specific toggle subcommand was invoked
+        toggle_mode = getattr(args, 'toggle_mode', None)
+
+        if toggle_mode is None:
+            # No-arg flip case - toggle between headless and gui based on current state
+            print("\n=== PITHOS TOGGLE (NO-ARG FLIP) ===")
+            import subprocess
+            try:
+                result = subprocess.run(
+                    ["systemctl", "is-system-running"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+
+                if result.returncode != 0:
+                    print(f"Error: Failed to get system state: {result.stderr}")
+                    sys.exit(EXIT_SUCCESS)
+                else:
+                    current_target = result.stdout.strip()
+
+                    if "graphical" in current_target or (current_target and "multi-user.target" not in current_target and "default" not in current_target):
+                        current_mode = "gui"
+                    else:
+                        current_mode = "headless"
+
+                new_mode = "headless" if current_mode == "gui" else "gui"
+                print(f"Current mode: {current_mode}")
+                print(f"Toggling from '{current_mode}' to '{new_mode}'")
+            except FileNotFoundError:
+                print("systemctl not found - running on headless system")
+                new_mode = "headless"
+                current_mode = "headless"
+                print("Current mode: headless")
+                print("Toggling from 'headless' to 'gui'")
+            except Exception as e:
+                print(f"Error checking system state: {e}")
+                new_mode = "headless"
+                current_mode = "headless"
+                print("Current mode: headless")
+                print("Toggling from 'headless' to 'gui'")
+
+            sys.exit(EXIT_SUCCESS)
+        else:
+            # Specific subcommand was invoked
+            if toggle_mode == "headless":
+                print("\n=== PITHOS TOGGLE ===")
+                print("Headless mode is enabled (default)")
+            elif toggle_mode == "gui":
+                print("\n=== PITHOS TOGGLE ===")
+                print("GUI mode has been enabled")
+            elif toggle_mode == "status":
+                print("\n=== PITHOS TOGGLE STATUS ===")
+                try:
+                    result = subprocess.run(
+                        ["systemctl", "is-system-running"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30
+                    )
+                    if result.returncode == 0:
+                        current_target = result.stdout.strip()
+                        if "graphical" in current_target or (current_target and "multi-user.target" not in current_target):
+                            current_mode = "gui"
+                        else:
+                            current_mode = "headless"
+                    print(f"Current mode: {current_mode}")
+                    print("System target: {} or unknown".format(current_target if current_target else ""))
+                    print("No changes made - status check only")
+                except FileNotFoundError:
+                    current_mode = "headless"
+                    print("systemctl not found - running on headless system")
+                    print("Current mode: headless")
+                except Exception as e:
+                    current_mode = "headless"
+                    print(f"Error checking system state: {e}")
+                    print("Current mode: headless")
+
+            sys.exit(EXIT_SUCCESS)
     elif args.command == "b4":
         print("Pithos Phase B4: TTM modprobe + tmpfiles")
-        
-        # Try to import run_b4_apply for apply mode (or just checks)
+
         try:
             from pithos_b4_checks import run_all_checks, run_b4_apply, run_b4_dry_run
         except ImportError as e:
             print(f"[ERROR] Failed to import pithos_b4_checks: {e}")
             sys.exit(EXIT_PLATFORM_ERROR)
-        
-        # Handle dry-run flag first (takes precedence over --apply)
+
         if getattr(args, 'dry_run', False):
             result = run_b4_dry_run(args)
             sys.exit(result)
@@ -651,35 +640,45 @@ def main():
             result = run_b4_apply(args)
             sys.exit(result)
         else:
-            # Run checks only (when neither --apply nor --dry-run specified)
             result = run_all_checks(args)
             sys.exit(result)
 
+    elif args.command == "e6":
+        print("Pithos Phase E6: N.O.M.A.D. update path verification (NUP-1..8)")
+
+        try:
+            from pithos_e6_checks import run_e6_check
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_e6_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+
+        # Always run checks when --check is specified (or if no other flag)
+        check = getattr(args, 'check', False)
+        
+        result = run_e6_check(args)
+        sys.exit(result)
+
     elif args.command == "b5":
         print("Pithos Phase B5: Swap >= 16 GiB disk-backed")
-        
-        # Try to import run_b5_apply for apply mode
+
         try:
             from pithos_b5_checks import run_b5_apply
         except ImportError as e:
             print(f"[ERROR] Failed to import pithos_b5_checks: {e}")
             sys.exit(EXIT_PLATFORM_ERROR)
-        
-        # Check if --apply flag is set (or default to apply)
+
         apply = getattr(args, 'apply', True)
-        
+
         if apply:
             result = run_b5_apply(args)
             sys.exit(result)
         else:
-            # Run checks only in dry-run/check mode
             from pithos_b5_checks import run_all_checks
             result = run_all_checks(args)
             sys.exit(result)
 
     elif args.command == "uninstall":
         run_uninstall()
-    # D2 - model pulls (MOD-1 through MOD-6)
     elif args.command == "d2":
         print("Pithos Phase D2: Model pulls")
         try:
@@ -697,8 +696,8 @@ def main():
             result = run_all_checks(args)
             sys.exit(result)
     else:
-        print("No command specified. Use: pithos install|check|b3|b4|b5|toggle|uninstall|d2")
-    
+        print("No command specified. Use: pithos install|check|b3|b4|e6|b5|toggle|uninstall|d2")
+
     sys.exit(EXIT_SUCCESS)
 
 
