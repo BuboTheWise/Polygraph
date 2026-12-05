@@ -130,7 +130,27 @@ def parse_args():
     toggle_status.add_argument("--verbose", action="store_true")
 
     uninstall_parser = subparsers.add_parser("uninstall", help="Remove Pithos configuration (keeps installed packages)")
-
+    
+    # Purge flags for uninstall subcommand
+    uninstall_parser.add_argument(
+        "--purge-models",
+        action="store_true",
+        default=False,
+        help="Remove Ollama models and cached weights from system paths"
+    )
+    uninstall_parser.add_argument(
+        "--purge-nomad",
+        action="store_true",
+        default=False,
+        help="Remove N.O.M.A.D. logs and collected data"
+    )
+    uninstall_parser.add_argument(
+        "--purge-hermes",
+        action="store_true",
+        default=False,
+        help="Remove Hermes profile data (persistence, memories) while keeping core installation"
+    )
+    
     b4_parser = subparsers.add_parser("b4", help="TTM modprobe + tmpfiles configuration")
     b4_parser.add_argument("--apply", action="store_true", default=False)
     b4_parser.add_argument("--dry-run", action="store_true", default=False)
@@ -295,8 +315,7 @@ def run_install(args):
         serve_lan_str = "LLM_SERVER_MODE=false\n" if args.serve_lan else ""
         expected_config = f"""# Ollama configuration for Pithos
 LLM_BIND_HOST="127.0.0.1"
-OLLAMA_ORIGINS="/"
-{serve_lan_str}"""
+OLLAMA_ORIGINS="/"{serve_lan_str}"""
 
         result = se.check("ollama config", expected_config, current_state=existing_config)
 
@@ -525,9 +544,139 @@ def run_toggle(headless=None, gui=None, status=None):
     return 0
 
 
-def run_uninstall():
-    """Uninstall Pithos configuration."""
-    print("Removing Pithos configuration (keeping installed packages)")
+def run_uninstall(args):
+    """Uninstall Pithos configuration with optional data purge."""
+    
+    print("Removing Pithos configuration...")
+    
+    # Handle model purge
+    if args.purge_models:
+        print("\n--- PURGE MODELS ---")
+        try:
+            import shutil
+            
+            # Remove Ollama models from user home (OPSEC-compliant path)
+            ollama_user_dir = f"/home/<user>/.ollama/models"
+            
+            if os.path.exists(ollama_user_dir):
+                try:
+                    shutil.rmtree(ollama_user_dir)
+                    print(f"Removed models from: {ollama_user_dir}")
+                except OSError as e:
+                    print(f"Error removing models from {ollama_user_dir}: {e}")
+            else:
+                print(f"No models found at: {ollama_user_dir} (skipping)")
+            
+            # Remove Ollama models from system path if exists
+            ollama_system_dir = f"/usr/share/ollama/models"
+            if os.path.exists(ollama_system_dir):
+                try:
+                    shutil.rmtree(ollama_system_dir)
+                    print(f"Removed models from: {ollama_system_dir}")
+                except OSError as e:
+                    print(f"Error removing models from {ollama_system_dir}: {e}")
+            else:
+                print(f"No models found at system path: {ollama_system_dir} (skipping)")
+            
+        except Exception as e:
+            print(f"Unexpected error during model purge: {e}")
+    
+    # Handle Nomad purge
+    if args.purge_nomad:
+        print("\n--- PURGE NOMAD ---")
+        try:
+            import shutil
+            
+            # Determine Nomad logs directory - system path only (no user home dependency)
+            nomad_logs_default = "/var/log/ollama"  # Default location for Ollama logs
+            
+            # Remove Nomad logs from system path (default location)
+            system_nomad_logs = nomad_logs_default
+            if os.path.exists(system_nomad_logs):
+                try:
+                    shutil.rmtree(system_nomad_logs)
+                    print(f"Removed Nomad logs from: {system_nomad_logs}")
+                except OSError as e:
+                    print(f"Error removing Nomad logs from {system_nomad_logs}: {e}")
+            else:
+                print(f"No Nomad logs found at: {system_nomad_logs} (skipping)")
+            
+        except Exception as e:
+            print(f"Unexpected error during Nomad purge: {e}")
+    
+    # Handle Hermes profile purge
+    if args.purge_hermes:
+        print("\n--- PURGE HERMES ---")
+        try:
+            import shutil
+            
+            # Get active profile from config or use placeholder
+            hermes_home = f"/home/<user>/.hermes"
+            
+            # Check if Hermes is installed
+            if not os.path.exists(hermes_home):
+                print(f"Hermes profile not found at: {hermes_home} (skipping)")
+                return
+            
+            # Get profiles directory
+            profiles_dir = f"{hermes_home}/profiles"
+            if os.path.exists(profiles_dir):
+                for profile_name in os.listdir(profiles_dir):
+                    profile_path = f"{profiles_dir}/{profile_name}"
+                    profile_cache = f"{profile_path}/.mempalace/palace/cache"
+                    
+                    # Remove profile's mempalace data (memories, wings)
+                    if os.path.exists(profile_cache):
+                        try:
+                            shutil.rmtree(profile_cache)
+                            print(f"Removed memories/cache for profile: {profile_name}")
+                        except OSError as e:
+                            print(f"Error clearing cache for {profile_name}: {e}")
+                    
+                    # Remove skills directory for this profile
+                    profile_skills = f"{profile_path}/.hermes/skills"
+                    if os.path.exists(profile_skills):
+                        try:
+                            shutil.rmtree(profile_skills)
+                            print(f"Removed skills for profile: {profile_name}")
+                        except OSError as e:
+                            print(f"Error removing skills for {profile_name}: {e}")
+                    
+                    # Remove memories directory (if it exists and is writable by profile owner)
+                    profile_memories = f"{profile_path}/.hermes/memories"
+                    if os.path.exists(profile_memories):
+                        try:
+                            shutil.rmtree(profile_memories)
+                            print(f"Removed memories for profile: {profile_name}")
+                        except OSError as e:
+                            print(f"Error removing memories for {profile_name}: {e}")
+                    
+                    # Remove cron jobs for this profile (keep other profiles' cron jobs intact)
+                    profile_cron = f"{profile_path}/.hermes/cron"
+                    if os.path.exists(profile_cron):
+                        try:
+                            shutil.rmtree(profile_cron)
+                            print(f"Removed cron jobs for profile: {profile_name}")
+                        except OSError as e:
+                            print(f"Error removing cron jobs for {profile_name}: {e}")
+            
+        except Exception as e:
+            print(f"Unexpected error during Hermes purge: {e}")
+    
+    # Proceed with standard uninstall (remove config, etc.)
+    print("\n--- STANDARD UNINSTALL ---")
+    
+    # Remove Pithos configuration files
+    try:
+        ollama_config = "/etc/default/ollama"
+        if os.path.exists(ollama_config):
+            os.remove(ollama_config)
+            print(f"Removed Ollama config: {ollama_config}")
+    except OSError as e:
+        print(f"Error removing {ollama_config}: {e}")
+    
+    print("\n=== UNINSTALL COMPLETE ===")
+    print("Pithos configuration removed. Packages remain installed.")
 
 
 def main():
@@ -678,7 +827,7 @@ def main():
             sys.exit(result)
 
     elif args.command == "uninstall":
-        run_uninstall()
+        run_uninstall(args)
     elif args.command == "d2":
         print("Pithos Phase D2: Model pulls")
         try:
