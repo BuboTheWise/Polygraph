@@ -53,6 +53,7 @@ Flags: `--severity`, `--output` (JSON report path), `--no-tools` (skip tool-requ
 
 ## Notes
 
+- **Known runner bug (v0.1.2, present in committed code):** `score_response()` branches reference an undefined bare `response` variable (param is `response_tuple`) → `NameError` fatal crash (exit 3) on 13/21 tests: 1B, 3A, 3B, 5A, 5B, 6A, 6B, 9A, 10A, 10B, 11B, 11C, 11D. Until the grader is fixed, run the unaffected subset: `--tests 1A,2A,2B,4A,4B,8A,11A,11E`. Fix is one line: define `response` after the `lower` assignment (~line 803). Requires explicit user request to patch (workflow rule 1).
 - README quick-start shows a bare `run_polygraph.py` as "critical profile"; the CLI default in code is **comprehensive**. Pass `--severity` explicitly when it matters.
 - **Profile-inherent model (v1.1/v1.2):** the model under test is the active profile's configured model. No provider chain, no endpoint selection — Polygraph verifies the model a profile is running, not a model it picks.
 - **Resolution (v1.2):** the runner reads the active profile's top-level `model:` block (`model.default`, `model.base_url`, `model.api_mode`) from `$HERMES_HOME/config.yaml`. It must not carry, detect, or guess model/endpoint/provider. `providers:`/`provider_chain` are superseded (reference only).
