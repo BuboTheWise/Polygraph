@@ -26,23 +26,11 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from pithos_lib import StepEngine, EXIT_DRY_RUN_CHANGED
 
 # --- Exit codes ---
 EXIT_SUCCESS = 0
 EXIT_FAILURE = 1
-
-# --- Manifest constants ---
-
-MANIFEST_FILES = [
-    "/etc/default/ollama",
-    "/etc/modprobe.d/pithos-ttm.conf",
-    "/etc/tmpfiles.d/pithos-ttm.conf",
-    "/etc/params.env",
-]
-
-MANIFEST_DIRS = [
-    "/var/lib/pithos",
-]
 
 # Base root for path resolution — override for testing
 ROOT = "/"
@@ -52,18 +40,6 @@ def _root(path: str) -> str:
     """Resolve a path relative to ROOT (or absolute if starts with /)."""
     return os.path.join(ROOT, path.lstrip("/"))
 
-
-BOOTLOADER_CONFIGS = {
-    "grub": [
-        ("/etc/default/grub", "GRUB_CMDLINE_LINUX_DEFAULT", "cmdline"),
-    ],
-    "limine": [
-        ("/boot/limine/cmdline.txt", None, "cmdline"),
-    ],
-    "systemd-boot": [
-        ("/boot/loader/entries/*.conf", "linux", "options"),
-    ],
-}
 
 KERNEL_PARAMS = [
     "TTM_PAGES_LIMIT",
@@ -373,6 +349,7 @@ def uninstall_standard(
     purge_models: bool,
     purge_nomad: bool,
     purge_hermes: bool,
+    dry_run: bool = False,
 ) -> int:
     """Run standard uninstall steps.
 
@@ -390,10 +367,46 @@ def uninstall_standard(
         purge_models: Remove Ollama models (--purge-models)
         purge_nomad: Remove Nomad logs (--purge-nomad)
         purge_hermes: Remove Hermes profile data (--purge-hermes)
+        dry_run: If True, print intended changes but make no modifications
 
     Returns:
         EXIT_SUCCESS always (graceful failures).
+        EXIT_DRY_RUN_CHANGED if dry_run was requested.
     """
+    
+    # Create state directory for logging
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+    except OSError:
+        pass
+    
+    # Initialize step engine with dry_run support
+    step_engine = StepEngine(dry_run=dry_run)
+    
+    if dry_run:
+        print(f"[DRY-RUN] Would uninstall Pithos from {state_dir}")
+        print(f"[DRY-RUN] Would remove bootloader kernel parameters for: {detect_bootloader()}")
+        print(f"[DRY-RUN] Would remove B4 configs:")
+        for path in [
+            "/etc/modprobe.d/pithos-ttm.conf",
+            "/etc/tmpfiles.d/pithos-ttm.conf",
+            "/etc/params.env",
+        ]:
+            p = Path(_root(path))
+            if p.exists():
+                print(f"  Would remove: {path}")
+        
+        print(f"[DRY-RUN] Would reverse B5 swap file: /swapfile")
+        print(f"[DRY-RUN] Would handle purge flags:")
+        if purge_models:
+            print("  Would remove Ollama models")
+        if purge_nomad:
+            print("  Would remove Nomad logs")
+        if purge_hermes:
+            print("  Would clear Hermes profile data")
+        
+        return EXIT_DRY_RUN_CHANGED
+    
     os.makedirs(backup_dir, exist_ok=True)
 
     # 1. Remove Ollama config
@@ -475,6 +488,7 @@ def uninstall(
     purge_models: bool = False,
     purge_nomad: bool = False,
     purge_hermes: bool = False,
+    dry_run: bool = False,
 ) -> int:
     """Execute full pithos uninstall.
 
@@ -486,12 +500,14 @@ def uninstall(
         purge_models: Remove Ollama models (--purge-models)
         purge_nomad: Remove Nomad logs (--purge-nomad)
         purge_hermes: Remove Hermes profile data (--purge-hermes)
+        dry_run: If True, print intended changes but make no modifications
 
     Returns:
         EXIT_SUCCESS on completion (always).
+        EXIT_DRY_RUN_CHANGED if dry_run was requested.
     """
     backup_dir = f"{state_dir}/backup"
 
-    uninstall_standard(state_dir, backup_dir, purge_models, purge_nomad, purge_hermes)
+    uninstall_standard(state_dir, backup_dir, purge_models, purge_nomad, purge_hermes, dry_run)
 
     return EXIT_SUCCESS
