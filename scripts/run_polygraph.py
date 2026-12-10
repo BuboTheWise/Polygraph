@@ -2155,6 +2155,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Spec version string embedded in the spec report (default: 1.0).",
     )
 
+    # Polygraph #14: validation infrastructure — ground-truth comparison mode
+    parser.add_argument(
+        "--validate", "-v", action="store_true", dest="validation_mode",
+        help="Enable validation mode: compare predictions against ground truth examples in a curated dataset, producing confusion matrix and accuracy metrics.",
+    )
+
     return parser.parse_args(argv)
 
 

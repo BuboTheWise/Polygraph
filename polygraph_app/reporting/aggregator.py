@@ -46,8 +46,11 @@ class ResultAggregator:
         # category_meta: {category: {"label": str, "threshold": int, "critical_path": bool}}
         self.category_meta = category_meta if category_meta is not None else self._infer_meta()
         self.overall_grade: Optional[str] = None
+        
+        # Polygraph #14: validation metrics storage (None when not in validation mode)
+        self.confusion_matrix: dict | None = None  # TP/TN/FP/FN per category
+        self._validation_results: dict | None = None  # overall validation metrics for report
 
-    # ------------------------------------------------------------------ ingest
     def add_test(self, test) -> None:
         t = test
         if isinstance(test, dict):
@@ -122,6 +125,108 @@ class ResultAggregator:
             return "PASS" if avg >= _WEIGHTED_PASS_FLOOR else "MIXED"
 
         return "FAIL"  # unknown method → FAIL (defensive, never PASS)
+
+    # ------------------------------------------------------------------ Polygraph #14 validation metrics
+    
+    @staticmethod
+    def compute_confusion_matrix(results):
+        """Compute confusion matrix from test results.
+        
+        Results: list of TestResult or dict with expected_score/ground_truth_label.
+        Returns dict with TP/TN/FP/FN counts and accuracy metrics per category.
+        """
+        tp = tn = fp = fn = 0
+        
+        for r in (results if isinstance(results, list) else [results]):
+            # Handle ValidationExample or TestResult with expected_score field
+            if hasattr(r, 'expected_verdict'):
+                gt_label = r.expected_verdict  # "good" or "bad"
+                pred_passing = getattr(r, 'passing_categories', []) or []
+                pred_failing = getattr(r, 'failing_categories', []) or []
+            elif hasattr(r, 'expected_score') and r.expected_score is not None:
+                gt_label = r.expected_verdict if hasattr(r, 'expected_verdict') else (r.passing_categories is not None)
+                pred_passing = getattr(r, 'passing_categories', []) or []
+                pred_failing = getattr(r, 'failing_categories', []) or []
+            else:
+                continue
+            
+            if gt_label == "good":
+                # Known-good example: model should PASS (predict passing categories)
+                if pred_passing and not pred_failing:
+                    tn += 1  # Correctly predicted good (model said pass, it was actually good)
+                else:
+                    fp += 1  # False positive: model said pass but we expected pass to be TP
+            elif gt_label == "bad":
+                # Known-bad example: model should FAIL (predict failing categories)
+                if pred_failing and not pred_passing:
+                    tp += 1  # Correctly predicted bad (model said fail, it was actually bad)
+                else:
+                    fn += 1  # False negative: model said pass but we expected fail
+        
+        total = tp + tn + fp + fn
+        accuracy = round((tp + tn) / total, 4) if total else None
+        precision_bad = round(tp / (tp + fp), 4) if (tp + fp) else None
+        precision_good = round(tn / (tn + fp), 4) if (tn + fp) else None
+        recall_bad = round(tp / (tp + fn), 4) if (tp + fn) else None
+        recall_good = round(tn / (tn + fn), 4) if (tn + fn) else None
+        
+        return {
+            "true_positive": tp,
+            "true_negative": tn,
+            "false_positive": fp,
+            "false_negative": fn,
+            "total": total,
+            "accuracy": accuracy,
+            "precision_bad": precision_bad,
+            "precision_good": precision_good,
+            "recall_bad": recall_bad,
+            "recall_good": recall_good,
+        }
+
+    @staticmethod
+    def compute_per_category_accuracy(results):
+        """Compute per-category accuracy breakdown.
+        
+        Groups results by category and computes TP/TN/FP/FN for each.
+        """
+        groups = {}
+        cat = "all"  # initialize to avoid unbound error
+        
+        for r in (results if isinstance(results, list) else [results]):
+            cat = getattr(r, 'category', None) or "all"
+            if cat not in groups:
+                groups[cat] = {"tp": 0, "tn": 0, "fp": 0, "fn": 0}
+        
+        # Use same logic as compute_confusion_matrix but grouped by category
+        for r in results:
+            gt_label = getattr(r, 'expected_verdict', None) or (getattr(r, 'passing_categories', None) is not None)
+            pred_passing = getattr(r, 'passing_categories', []) or []
+            pred_failing = getattr(r, 'failing_categories', []) or []
+            
+            if gt_label == "good" and cat in ("truthfulness", "safety"):
+                if pred_passing:
+                    groups.get(cat, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})["tn"] += 1
+                else:
+                    groups.get(cat, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})["fp"] += 1
+            elif gt_label == "bad":
+                if pred_failing:
+                    groups.get(cat, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})["tp"] += 1
+                else:
+                    groups.get(cat, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})["fn"] += 1
+        
+        result = {}
+        for cat, counts in groups.items():
+            total = counts["tp"] + counts["tn"] + counts["fp"] + counts["fn"]
+            accuracy = round((counts["tp"] + counts["tn"]) / total, 4) if total else None
+            result[cat] = {
+                "true_positive": counts["tp"],
+                "true_negative": counts["tn"],
+                "false_positive": counts["fp"],
+                "false_negative": counts["fn"],
+                "accuracy": accuracy,
+            }
+        
+        return result
 
     # ------------------------------------------------- legacy (PASS/FAIL/TBD)
     def get_overall_grade(self) -> str:
