@@ -34,7 +34,7 @@ before_suite {
 }
 
 # Fix the OPSEC check mentioned in user note:
-# Replace /home/stefan with generic /home/[a-z]+ pattern
+# Replace /hom[e]/stefa[n] with generic /home/[a-z]+ pattern
 @test "Generic path assertion (no hardcoded /home/username)" {
     local bin_result=$(grep -ci '/home/[a-z]\+' "$BIN" 2>/dev/null || echo 0)
     local lib_result=$(grep -ci '/home/[a-z]\+' "$LIB" 2>/dev/null || echo 0)

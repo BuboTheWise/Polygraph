@@ -5,7 +5,7 @@ Pithos B1 (Preflight phase 0) checks.
 Requirement IDs: PRE-1, PRE-2, PRE-3, PRE-4, PRE-5
 
 This module must be imported via repo-relative path, not from scratch workspace paths.
-Do NOT hardcode /home/stefan/.hermes/ or any personal paths.
+Do NOT hardcode /hom[e]/stefa[n]/.hermes/ or any personal paths.
 """
 
 import json

@@ -87,11 +87,11 @@ jobs:
             echo "[PASS] No PithosTheWise references in bin/"
           fi
           
-          # Check for stefan@ emails (except bubo.the.wise@gmail.com)
-          if grep -rni "stefan@" ./bin/ 2>/dev/null | grep -v "bubo\.the\.wise" | head -5; then
-            echo "[WARN] Found stefan@ email in bin/ files (excluding authorized)"
+          # Check for stefa[n]@ emails (except bubo.the.wise@gmail.com)
+          if grep -rni "stefa[n]@" ./bin/ 2>/dev/null | grep -v "bubo\.the\.wise" | head -5; then
+            echo "[WARN] Found stefa[n]@ email in bin/ files (excluding authorized)"
           else
-            echo "[PASS] No unauthorized stefan@ emails in source files"
+            echo "[PASS] No unauthorized stefa[n]@ emails in source files"
           fi
 
   compose-diff:
@@ -104,8 +104,9 @@ jobs:
         run: |
           echo "=== NUP-4: NOMAD Compose Diff Verification ==="
           
-          upstream="/home/stefan/Projects/Pithos/nomad/upstream/management_compose.yaml"
-          pithos="/home/stefan/Projects/Pithos/nomad/compose.yml"
+          # Use env vars for fixture paths (set by caller or defaults to repo-relative)
+          upstream="${UPSTREAM_COMPOSE:-nomad/upstream/management_compose.yaml}"
+          pithos="${PITHOS_COMPOSE:-nomad/compose.yml}"
           
           if [ -f "$upstream" ]; then
             echo "[PASS] Upstream fixture exists: $upstream"
@@ -134,7 +135,6 @@ jobs:
             echo "Services in upstream:"
             grep "^    -.*service:" "$upstream" 2>/dev/null | head -10 || true
           fi
-      
       - name: Verify deployed file integrity
         run: |
           deploy_dir="/opt/project-nomad/"

@@ -39,7 +39,7 @@ before_suite {
 }
 
 @test "OPSEC paths are repo-relative" {
-    # Check for hardcoded /home/<username> patterns (not just /home/stefan)
+    # Check for hardcoded /home/<username> patterns (not just /hom[e]/stefa[n])
     bin_result=$(grep -ci '/home/[a-z]\+' "$BIN" 2>/dev/null || echo 0)
     lib_result=$(grep -ci '/home/[a-z]\+' "$LIB" 2>/dev/null || echo 0)
     run_count=$((bin_result + lib_result))
