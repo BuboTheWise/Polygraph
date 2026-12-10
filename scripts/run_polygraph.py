@@ -2128,6 +2128,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fail the run if (ERROR + NOT_SCORED) / total_scored exceeds this fraction "
              "(0.0-1.0). Off by default — the gate is only active when explicitly set.",
     )
+
+    # --- Polygraph #13: spec scoring-pipeline report + CI exit-code contract ---
+    parser.add_argument(
+        "--spec-report", action="store_true", dest="spec_report",
+        help="Also emit the spec §3.3 JSON report (canonical schema) derived from "
+             "the same battery run, plus the spec §9 Markdown report.",
+    )
+    parser.add_argument(
+        "--spec-json", type=str, default=None, dest="spec_json",
+        help="Path to write the spec §3.3 JSON report (default: <output>.spec.json "
+             "or polygraph_spec_report.json).",
+    )
+    parser.add_argument(
+        "--spec-markdown", type=str, default=None, dest="spec_markdown",
+        help="Path to write the spec §9 Markdown report (default: <spec-json .md>).",
+    )
+    parser.add_argument(
+        "--grade-method", type=str, default=None, choices=["strict", "majority", "weighted"],
+        dest="grade_method",
+        help="Overall-grade method for the spec report (default: config overall_grade_method "
+             "or 'strict').",
+    )
+    parser.add_argument(
+        "--spec-version", type=str, default="1.0", dest="spec_version",
+        help="Spec version string embedded in the spec report (default: 1.0).",
+    )
+
     return parser.parse_args(argv)
 
 
@@ -2151,6 +2178,77 @@ def _cleanup_hermes_clone(profile_ctx) -> None:
         print(f"[hermes] WARNING: clone dir still present: {clone_dir}", file=sys.stderr)
     else:
         print(f"[hermes] cleanup OK: test profile removed (source '{source}' untouched)")
+
+
+def _emit_spec_report(runner, args) -> int:
+    """Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report from the
+    System A battery run, and return the spec exit-code.
+
+    Re-grades the SAME ``runner.report.results`` (System A) through the System
+    B pipeline (``polygraph_app``) using ``spec_report.system_a_to_system_b`` +
+    ``build_category_meta``, then writes the canonical JSON + Markdown. Returns
+    ``0`` for an overall PASS, ``1`` otherwise (spec §4 CI exit-code contract).
+
+    Only called when ``--spec-report`` is set; never raises (best-effort) —
+    the System A exit code is authoritative and already returned to the caller.
+    """
+    try:
+        try:
+            from scripts.spec_report import (
+                build_category_meta as _meta,
+                system_a_report_to_b as _to_b,
+            )
+        except ImportError:  # running as `python scripts/run_polygraph.py`
+            import spec_report
+            _meta, _to_b = spec_report.build_category_meta, spec_report.system_a_report_to_b
+        from polygraph_app.pipeline import run_pipeline
+    except Exception as e:  # noqa: BLE001 - best-effort
+        print(f"[spec-report] unavailable: {e}", file=sys.stderr)
+        return 0
+
+    try:
+        category_meta = _meta()
+        b_tests = _to_b(runner.report.results, category_meta)
+        grade_method = args.grade_method or "strict"
+        profile = runner.severity.value
+        result = run_pipeline(
+            b_tests,
+            category_meta=category_meta,
+            grade_method=grade_method,
+            profile=profile,
+            spec_version=args.spec_version,
+            include_spec_version=True,
+            exit_code_on_failure=True,
+        )
+        report = result.report
+        markdown = result.markdown
+
+        # --- resolve output paths (defaults derived from --output / cwd) ---
+        base = args.spec_json
+        if not base:
+            out = getattr(args, "output", None)
+            base = (out[:-5] + ".spec.json") if out and out.endswith(".json") else "polygraph_spec_report.json"
+        md_path = args.spec_markdown
+        if not md_path:
+            md_path = base[:-5] + ".md" if base.endswith(".json") else base + ".md"
+
+        with open(base, "w", encoding="utf-8") as f:
+            import json as _json
+            f.write(_json.dumps(report, indent=2))
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write(markdown)
+
+        print(f"\n[polygraph #13] Spec report (grade_method={grade_method}, profile={profile})")
+        print(f"  JSON     : {base}")
+        print(f"  Markdown : {md_path}")
+        print(f"  Overall  : {report['overall_grade']}   (exit_code={report['exit_code']})")
+        print("-" * 60)
+        print(markdown)
+        print("-" * 60, file=sys.stderr)
+        return int(result.exit_code)
+    except Exception as e:  # noqa: BLE001 - best-effort; never mask the run
+        print(f"[spec-report] error: {e}", file=sys.stderr)
+        return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2395,6 +2493,12 @@ def main(argv: list[str] | None = None) -> int:
             # Ensure asyncio is explicitly imported for sequential execution
             import asyncio
             exit_code = asyncio.run(runner.run())
+            # Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report and
+            # fold its CI exit-code contract into the run's exit code (PASS→0,
+            # non-PASS→1). OR'd so a stricter spec FAIL also forces a non-zero exit.
+            if args.spec_report:
+                spec_exit = _emit_spec_report(runner, args)
+                exit_code = exit_code | spec_exit
             _cleanup_hermes_clone(profile_ctx)  # SC #5: zero leftover test profiles
             return exit_code
     

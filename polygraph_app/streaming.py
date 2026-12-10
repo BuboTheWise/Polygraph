@@ -31,7 +31,9 @@ class StreamMetrics:
     
     ttft_content: float | None = None  # time to first content token
     
-    ttft_ms: float | None = None  # time to first any token
+    ttft_ms: float | None = None  # time to first any token (canonical)
+    
+    ttft_any: float | None = None  # alias kept for System A callers / mock_server contract
     
     e2e: float | None = None  # end-to-end latency
     
