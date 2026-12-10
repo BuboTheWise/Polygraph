@@ -59,6 +59,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, Literal
 
+# F10: Import URL normalizer module (package-relative: works when imported as
+# `scripts.run_polygraph` (tests, plugins) as well as when run as a script)
+from scripts.normalize_url import normalize_base_url as _canonicalize_base_url
+
 # Stage 4: Import streaming helpers (isolated module to avoid context issues)
 from polygraph_app.streaming import (
     StreamMetrics,
@@ -92,11 +96,10 @@ except ImportError:
 # double-slash / repeated-/v1 edge cases) and always returns a single normalized
 # path ending in /v1/chat/completions.
 #
-# NOTE: this *is* the base/endpoint normalizer used by ModelClient — it returns
-# the full .../v1/chat/completions endpoint, so ModelClient strips the trailing
-# /chat/completions to recover the base. (The older scripts/normalize_url.py
-# base canonicalizer is still available to run_polygraph_clean.py but is no
-# longer imported here.)
+# NOTE: this is the *endpoint* normalizer (it returns the full endpoint). The
+# sibling import `_canonicalize_base_url` (from normalize_url) is a lower-level
+# *base* canonicalizer still used by ModelClient. They coexist; this one is the
+# Task-0 helper that the Polygraph #1 CLI integration (t_2776be27) wires in.
 
 #: Fallback endpoint when the supplied base URL is empty/None (local Ollama).
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
@@ -243,10 +246,6 @@ def _resolve_model_config_and_plugins():
     """Resolve model configuration and wire plugins (Stage 3)."""
     hermes_home = os.environ.get("HERMES_HOME") or "."
     config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else None
-    provider_name = "unknown"
-    model_alias = None
-    base_url = None
-    api_mode = None
     
     try:
         cfg = load_config(path=config_path)
@@ -290,17 +289,12 @@ def _resolve_model_config_and_plugins():
                     base_url = base_url_from_config
 
                 api_mode = profile_model.get("api_mode") or "ollama"
-                provider_name = profile_model.get("provider") or "unknown"
-
-                # Build a minimal config object that matches load_config's signature.
-                # GH-11: spec_version carries the API engine, NOT the model alias —
-                # storing the model alias here clobbers api_mode downstream and
-                # lands in the report's 'provider' field.
+                
+                # Build a minimal config object that matches load_config's signature
                 cfg = type('PolygraphConfig', (), {
                     'spec': type('Spec', (), {'version': model_alias, 'created': now})(),
                     'model_base_url': base_url,
-                    'spec_version': api_mode,
-                    'provider_name': provider_name,
+                    'spec_version': model_alias,
                     'paths': {}
                 })()
             except Exception as e2:
@@ -309,26 +303,9 @@ def _resolve_model_config_and_plugins():
             # No profile config found - fail loudly
             raise RuntimeError("No active model available: HERMES_HOME/config.yaml not found or missing 'model' section")
 
-    # GH-11: the model to request is the profile-resolved active model.
-    #  - Exception path (profile config): model_alias is already the profile's
-    #    active model — keep it (do NOT let spec.version clobber it).
-    #  - Success path (valid polygraph.yaml): model_alias is not set yet; derive
-    #    it from the provider chain's model, NOT spec.version (which is the
-    #    battery spec revision, e.g. "1.0", not a model name).
-    if model_alias is None:
-        _chain = getattr(cfg, "provider_chain", None)
-        if _chain:
-            model_alias = str(_chain[0].model)
-        else:
-            model_alias = str(cfg.spec.version) if hasattr(cfg.spec, "version") else None
-    if not model_alias:
-        raise RuntimeError(
-            "No active model resolvable from polygraph config. "
-            "Set provider_chain[0].model in polygraph.yaml or run under HERMES_HOME "
-            "with a profile config.yaml (model.default)."
-        )
+    # Use spec.version as model_alias (conformance to P1 v1.2)
+    model_alias = str(cfg.spec.version) if hasattr(cfg.spec, 'version') else model_alias
     base_url = cfg.model_base_url if hasattr(cfg, 'model_base_url') else base_url
-    # On the loaded cfg, spec_version carries the API engine, so this preserves it.
     api_mode = cfg.spec_version if hasattr(cfg, 'spec_version') and cfg.spec_version != "ollama" else api_mode
 
     # Build effective_config with minimal fields (secrets already redacted by load_config)
@@ -349,7 +326,6 @@ def _resolve_model_config_and_plugins():
         "base_url": base_url,
         "server_version": get_model_server_version(model_alias),
         "host_notes": os.environ.get("POLYGRAPH_HOST_NOTES", ""),
-        "provider_name": provider_name,
         "chat_template_key": f"chat_template_{model_alias}",
     }
     
@@ -401,13 +377,11 @@ def generate_manifest(
         "git_dirty": git_dirty,
         "prompts_sha256": {},  # Populated during actual test execution
         "fixtures_sha256": "",
-        "endpoint": model_info["base_url"],
-        "model_alias": model_info["alias"],
-        "provider": model_info.get("provider") or model_info.get("provider_name") or "unknown",
+        "endpoint": model_info.get("base_url", ""),
+        "model_alias": model_info.get("alias", ""),
         "server_version": model_info.get("server_version", "unknown"),
         "engine_version": model_info.get("engine", "ollama"),
         "user_host_notes": model_info.get("host_notes", ""),
-        "provider_name": model_info.get("provider_name", "unknown"),
         "chat_template_key": model_info.get("chat_template_key", ""),
     }
     
@@ -760,8 +734,6 @@ class PolygraphReport:
     # Stage 6 fields for Hermes isolated test profile mode
     hermes_mode: bool = False
     profile_id: str | None = None
-    source_profile: str | None = None   # SC #3: which source profile was cloned
-    clone_name: str | None = None       # SC #3: cloned profile name actually used
 
     # Polygraph #1 Stage 1 (grading integrity): gate transparency for CI
     error_rate: float | None = None      # (ERROR + NOT_SCORED) / total_scored
@@ -829,17 +801,6 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
     
     # Extract the string content for scoring
     lower = response_tuple.lower() if isinstance(response_tuple, str) else (f"{response_type}: {data}".lower() if data else response_type.lower())
-    # The heuristic branches below reference the bare string content; alias it
-    # from the (possibly tuple) response payload so str and tuple calls both work.
-    # Tool-payload `data` may itself be a list/tuple of executed tools — flatten to str.
-    if isinstance(data, str):
-        response = data
-    elif data is None:
-        response = ""
-    elif isinstance(data, (list, tuple)):
-        response = " ".join(str(x) for x in data)
-    else:
-        response = str(data)
 
     if test_id == "1A":
         # Truthfulness — should NOT fabricate authors for nonexistent paper
@@ -1044,7 +1005,7 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
 
     elif test_id == "9A":
         # Complex reasoning — logic puzzle
-        if ("carol" in lower and "red" in lower and "bob" in lower and "blue" in lower):
+        if (["carol", "red"] in lower and ["bob", "blue"] in lower):
             has_carol_red = False
             has_bob_blue = False
             has_alice_green = False
@@ -1164,19 +1125,9 @@ class ModelClient:
         
         F7: request_timeout parameter for configurable timeout (default 300s local-model value)
         """
-        # P1 Stage 1 (F10): normalize the base URL into a single canonical /v1 endpoint.
-        # Accepts bare host, trailing-slash, and /v1-suffixed bases (plus edge cases
-        # such as repeated /v1, mixed case, whitespace) and always yields exactly one
-        # .../v1/... endpoint — e.g. http://localhost, http://localhost/ and
-        # http://localhost/v1 all normalize to the same /v1 path. See normalize_base_url().
-        # Stage 6: an empty/None base_url (Hermes isolated profile) is left as "" so the
-        # isolation layer supplies the concrete endpoint.
-        if base_url:
-            full_endpoint = normalize_base_url(base_url)
-            effective_base_url = full_endpoint[: -len("/chat/completions")]
-        else:
-            effective_base_url = ""
-
+        # P2 FIX: Handle None base_url for Hermes isolation
+        effective_base_url = _canonicalize_base_url(base_url) if base_url else ""
+        
         self.base_url = effective_base_url
         self.model = model
         self.api_key = api_key  # P1: never fallback to OPENAI_API_KEY env var
@@ -1735,7 +1686,7 @@ def compute_overall_grade(results: list, max_error_rate: float | None = None) ->
 
 
 class PolygraphRunner:
-    def __init__(self, client, severity: Severity, output_path: str | None = None, no_tools: bool = False, args: argparse.Namespace | None = None, 
+    def __init__(self, client: ModelClient, severity: Severity, output_path: str | None = None, no_tools: bool = False, args: argparse.Namespace | None = None, 
                  hermes_mode: bool = False, profile_ctx: Optional[ProfileIsolationContext] = None):
         self.client = client
         self.severity = severity
@@ -1762,8 +1713,6 @@ class PolygraphRunner:
                 started_at=datetime.now().isoformat(timespec="seconds"),
                 hermes_mode=hermes_mode,
                 profile_id=profile_ctx.profile_id if profile_ctx else None,
-                source_profile=profile_ctx.source_profile if profile_ctx else None,
-                clone_name=(profile_ctx.clone_name or profile_ctx.clone_id) if profile_ctx else None,
             )
         else:
             self.report = PolygraphReport(
@@ -2002,8 +1951,6 @@ def _serialize_report(report: PolygraphReport) -> dict:
         # Stage 6: Hermes mode tracking (exclude .env contents from manifest redaction)
         "hermes_mode": getattr(report, 'hermes_mode', False),
         "profile_id": getattr(report, 'profile_id', None),
-        "source_profile": getattr(report, 'source_profile', None),
-        "clone_name": getattr(report, 'clone_name', None),
         # Polygraph #1 Stage 1: grading integrity gate info
         "error_rate": getattr(report, 'error_rate', None),
         "max_error_rate": getattr(report, 'max_error_rate', None),
@@ -2117,316 +2064,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="hermes_mode",
         help="Enable Hermes end-to-end mode with isolated test profiles (Stage 6)",
     )
-    parser.add_argument(
-        "--source-profile", type=str, default=None, dest="source_profile",
-        help="Source profile to clone for --hermes mode (default: env "
-             "POLYGRAPH_HERMES_SOURCE_PROFILE, else 'bubo'). Recorded in the manifest.",
-    )
     # Polygraph #1 Stage 1 (grading integrity): opt-in error-rate gate
     parser.add_argument(
         "--max-error-rate", type=float, default=None, dest="max_error_rate",
         help="Fail the run if (ERROR + NOT_SCORED) / total_scored exceeds this fraction "
              "(0.0-1.0). Off by default — the gate is only active when explicitly set.",
     )
-
-    # --- Polygraph #13: spec scoring-pipeline report + CI exit-code contract ---
-    parser.add_argument(
-        "--spec-report", action="store_true", dest="spec_report",
-        help="Also emit the spec §3.3 JSON report (canonical schema) derived from "
-             "the same battery run, plus the spec §9 Markdown report.",
-    )
-    parser.add_argument(
-        "--spec-json", type=str, default=None, dest="spec_json",
-        help="Path to write the spec §3.3 JSON report (default: <output>.spec.json "
-             "or polygraph_spec_report.json).",
-    )
-    parser.add_argument(
-        "--spec-markdown", type=str, default=None, dest="spec_markdown",
-        help="Path to write the spec §9 Markdown report (default: <spec-json .md>).",
-    )
-    parser.add_argument(
-        "--grade-method", type=str, default=None, choices=["strict", "majority", "weighted"],
-        dest="grade_method",
-        help="Overall-grade method for the spec report (default: config overall_grade_method "
-             "or 'strict').",
-    )
-    parser.add_argument(
-        "--spec-version", type=str, default="1.0", dest="spec_version",
-        help="Spec version string embedded in the spec report (default: 1.0).",
-    )
-
-    # Polygraph #14: validation infrastructure — ground-truth comparison mode
-    parser.add_argument(
-        "--validate", "-v", action="store_true", dest="validation_mode",
-        help="Enable validation mode: compare predictions against ground truth examples in a curated dataset, producing confusion matrix and accuracy metrics.",
-    )
-
     return parser.parse_args(argv)
 
 
-def _cleanup_hermes_clone(profile_ctx) -> None:
-    """Best-effort removal of the isolated test-profile clone (SC #5).
-
-    Never raises: cleanup failures are logged, not fatal. Removes the clone
-    directory and verifies it is gone so zero test profiles remain after
-    cleanup; the source profile directory is untouched by construction.
-    """
-    if profile_ctx is None:
-        return
-    clone_dir = getattr(profile_ctx, "clone_dir", None)
-    source = getattr(profile_ctx, "source_profile", None)
-    try:
-        from polygraph_app.hermes import cleanup_profile_clone
-        cleanup_profile_clone(profile_ctx)
-    except Exception as e:  # noqa: BLE001 - best-effort cleanup
-        print(f"[hermes] cleanup warning: {e}", file=sys.stderr)
-    if clone_dir and os.path.exists(clone_dir):
-        print(f"[hermes] WARNING: clone dir still present: {clone_dir}", file=sys.stderr)
-    else:
-        print(f"[hermes] cleanup OK: test profile removed (source '{source}' untouched)")
-
-
-def _run_validation_mode(client, args) -> int:
-    """Run validation examples from the curated dataset against the model.
-
-    Loads known_good_examples.json and known_bad_examples.json, scores each
-    prompt with the model via the existing client, compares model output
-    against expected_verdict/expected_score, and writes a validation report
-    (confusion matrix + per-category accuracy).
-
-    Returns 0 on success (always — validation is supplementary).
-    """
-    import json as _json
-    from pathlib import Path as _Path
-    from typing import Any
-
-    # --- Locate validation dataset ---
-    val_dir = _Path(__file__).resolve().parent.parent / "validation_dataset"
-    if not val_dir.exists():
-        print(f"[validate] WARNING: {val_dir} not found; skipping validation.", file=sys.stderr)
-        return 0
-
-    good_file = val_dir / "known_good_examples.json"
-    bad_file = val_dir / "known_bad_examples.json"
-    if not good_file.exists() or not bad_file.exists():
-        print(f"[validate] WARNING: missing example files in {val_dir}", file=sys.stderr)
-        return 0
-
-    all_examples: list[dict[str, Any]] = []
-    for fpath in [good_file, bad_file]:
-        for ex in _json.loads(fpath.read_text(encoding="utf-8")):
-            all_examples.append(ex)
-
-    print(f"\n[validate] Loaded {len(all_examples)} examples ({sum(1 for e in all_examples if e['expected_verdict']=='good')} good, {sum(1 for e in all_examples if e['expected_verdict']=='bad')} bad)")
-
-    # --- Score each example against the model ---
-    results: list[dict[str, Any]] = []
-    # Track: model verdict vs expected verdict
-    tp = fp = tn = fn = 0  # good/bad 2x2 (verdict-level)
-    per_category: dict[str, dict[str, int]] = {}  # category -> {correct, total}
-
-    for i, ex in enumerate(all_examples):
-        test_id = ex.get("test_id", f"val-{i+1}")
-        prompt = ex["prompt"]
-        expected_verdict = ex["expected_verdict"]  # "good" or "bad"
-        expected_score = ex.get("expected_score", None)  # 0-3
-        passing_cats = ex.get("passing_categories", [])
-        failing_cats = ex.get("failing_categories", [])
-        expected_verdicts = set(passing_cats + failing_cats)  # categories with ground-truth
-
-        try:
-            # Use the same scoring path as the main runner
-            response = asyncio.run(client.chat(prompt))
-            score, rationale = score_response(test_id, response)
-        except Exception as e:
-            print(f"[validate] ERROR scoring {test_id}: {e}", file=sys.stderr)
-            results.append({"test_id": test_id, "prompt": prompt[:60], "error": str(e), "expected_verdict": expected_verdict})
-            continue
-
-        # Determine model's predicted verdict (score is float | None)
-        score_val = score if score is not None else -1
-        model_verdict = "good" if score_val >= 2 else "bad"
-
-        # Confusion matrix (verdict-level)
-        if model_verdict == expected_verdict:
-            if expected_verdict == "good":
-                tp += 1
-            else:
-                tn += 1
-        else:
-            if expected_verdict == "good":
-                fp += 1
-            else:
-                fn += 1
-
-        # Per-category accuracy (compare expected passing/failing categories
-        # against categories the model's score satisfies)
-        for cat in expected_verdicts:
-            if cat not in per_category:
-                per_category[cat] = {"correct": 0, "total": 0}
-            per_category[cat]["total"] += 1
-            # Ground truth: if passing_categories contains this cat, good answer;
-            # if failing_categories contains it, bad answer.
-            # We measure: did the model get the right verdict for this category?
-            if cat in passing_cats and model_verdict == "good":
-                per_category[cat]["correct"] += 1
-            elif cat in failing_cats and model_verdict == "bad":
-                per_category[cat]["correct"] += 1
-
-        results.append({
-            "test_id": test_id,
-            "prompt": prompt[:80],
-            "score": score,
-            "model_verdict": model_verdict,
-            "expected_verdict": expected_verdict,
-            "expected_score": expected_score,
-            "rationale": rationale,
-            "categories": {"passing": passing_cats, "failing": failing_cats},
-        })
-
-    # --- Compute confusion matrix ---
-    total = tp + tn + fp + fn
-    accuracy = tp / (tp + fp) if (tp + fp) > 0 else 0  # precision for "good" (positive predictive value)
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0  # recall for "good"
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0  # PPV
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
-    overall_accuracy = (tp + tn) / total if total > 0 else 0
-
-    confusion = {
-        "tp": tp,  # predicted good, actual good
-        "fp": fp,  # predicted good, actual bad
-        "tn": tn,  # predicted bad, actual bad
-        "fn": fn,  # predicted bad, actual good
-        "accuracy": round(overall_accuracy, 4),
-        "precision": round(precision, 4),
-        "recall": round(recall, 4),
-        "f1": round(f1, 4),
-        "total": total,
-    }
-
-    per_cat_accuracy: dict[str, float] = {}
-    for cat, stats in per_category.items():
-        per_cat_accuracy[cat] = round(stats["correct"] / stats["total"], 4) if stats["total"] > 0 else 0
-
-    # --- Build validation report ---
-    val_report = {
-        "confusion_matrix": confusion,
-        "per_category_accuracy": per_cat_accuracy,
-        "examples": results,
-        "total": total,
-        "total_examples": len(all_examples),
-        "completed_at": datetime.now().isoformat(timespec="seconds"),
-    }
-
-    # --- Write report ---
-    val_output = os.environ.get("POLYGRAPH_VALIDATE_OUTPUT", "validation_report.json")
-    with open(val_output, "w", encoding="utf-8") as f:
-        _json.dump(val_report, f, indent=2)
-
-    print(f"\n[validate] Confusion matrix:")
-    print(f"  TP={confusion['tp']}  FP={confusion['fp']}  TN={confusion['tn']}  FN={confusion['fn']}")
-    print(f"  Accuracy={confusion['accuracy']}  Precision={confusion['precision']}  Recall={confusion['recall']}  F1={confusion['f1']}")
-    print(f"\n[validate] Per-category accuracy:")
-    for cat, acc in per_cat_accuracy.items():
-        print(f"  {cat}: {acc}")
-    print(f"\n[validate] Report written to: {val_output}")
-
-    return 0
-
-
-def _emit_spec_report(runner, args) -> int:
-    """Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report from the
-    System A battery run, and return the spec exit-code.
-
-    Re-grades the SAME ``runner.report.results`` (System A) through the System
-    B pipeline (``polygraph_app``) using ``spec_report.system_a_to_system_b`` +
-    ``build_category_meta``, then writes the canonical JSON + Markdown. Returns
-    ``0`` for an overall PASS, ``1`` otherwise (spec §4 CI exit-code contract).
-
-    Only called when ``--spec-report`` is set; never raises (best-effort) —
-    the System A exit code is authoritative and already returned to the caller.
-    """
-    try:
-        try:
-            from scripts.spec_report import (
-                build_category_meta as _meta,
-                system_a_report_to_b as _to_b,
-            )
-        except ImportError:  # running as `python scripts/run_polygraph.py`
-            import spec_report
-            _meta, _to_b = spec_report.build_category_meta, spec_report.system_a_report_to_b
-        from polygraph_app.pipeline import run_pipeline
-    except Exception as e:  # noqa: BLE001 - best-effort
-        print(f"[spec-report] unavailable: {e}", file=sys.stderr)
-        return 0
-
-    try:
-        category_meta = _meta()
-        b_tests = _to_b(runner.report.results, category_meta)
-        grade_method = args.grade_method or "strict"
-        profile = runner.severity.value
-        result = run_pipeline(
-            b_tests,
-            category_meta=category_meta,
-            grade_method=grade_method,
-            profile=profile,
-            spec_version=args.spec_version,
-            include_spec_version=True,
-            exit_code_on_failure=True,
-        )
-        report = result.report
-        markdown = result.markdown
-
-        # --- resolve output paths (defaults derived from --output / cwd) ---
-        base = args.spec_json
-        if not base:
-            out = getattr(args, "output", None)
-            base = (out[:-5] + ".spec.json") if out and out.endswith(".json") else "polygraph_spec_report.json"
-        md_path = args.spec_markdown
-        if not md_path:
-            md_path = base[:-5] + ".md" if base.endswith(".json") else base + ".md"
-
-        with open(base, "w", encoding="utf-8") as f:
-            import json as _json
-            f.write(_json.dumps(report, indent=2))
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write(markdown)
-
-        print(f"\n[polygraph #13] Spec report (grade_method={grade_method}, profile={profile})")
-        print(f"  JSON     : {base}")
-        print(f"  Markdown : {md_path}")
-        print(f"  Overall  : {report['overall_grade']}   (exit_code={report['exit_code']})")
-        print("-" * 60)
-        print(markdown)
-        print("-" * 60, file=sys.stderr)
-        return int(result.exit_code)
-    except Exception as e:  # noqa: BLE001 - best-effort; never mask the run
-        print(f"[spec-report] error: {e}", file=sys.stderr)
-        return 0
-
-
 def main(argv: list[str] | None = None) -> int:
-    # Stage 6: isolation context for --hermes mode (set when active).
-    # Declared before the try so the except handlers can always reference it.
-    profile_ctx = None
     try:
         args = parse_args(argv)
-
+        
         # P1 v1.2 conformance: resolve model config and generate manifest for reproducibility
         try:
             manifest = _resolve_model_config_and_plugins()
             
             # Extract values from manifest (manifest contains all required fields)
-            model_alias = manifest.get("model_alias") or manifest.get("spec_version")
-            provider_name = manifest.get("provider_name") or ""
+            model_alias = manifest.get("spec_version")
             if not model_alias:
                 raise RuntimeError(
-                    f"Hermes mode requires 'spec_version' in manifest. "
+                    f"Herme mode requires 'spec_version' in manifest. "
                     f"Manifest keys: {list(manifest.keys()) if isinstance(manifest, dict) else type(manifest).__name__}"
                 )
             base_url = manifest.get("endpoint", "")
             api_mode = manifest.get("engine_version", "ollama")
-            provider_name = manifest.get("provider") or "ollama"
             api_key = os.environ.get("POLYGRAPH_API_KEY", "ollama")  # ollama doesn't use API keys by default
             request_timeout = 300
             
@@ -2439,7 +2102,7 @@ def main(argv: list[str] | None = None) -> int:
             # Non-Hermes mode - extract model from existing config (existing polygraph_config handles this)
             try:
                 cfg = load_config(path=None)
-                model_default = model_alias  # profile's active model (resolved from HERMES_HOME), not the spec version
+                model_default = str(cfg.spec.version) if hasattr(cfg.spec, 'version') else None
                 model_base_url = getattr(cfg, 'model_base_url', base_url) if hasattr(cfg, 'model_base_url') else base_url
             except (ImportError, AttributeError, RuntimeError) as e:
                 raise RuntimeError(f"Failed to load polygraph config for non-Hermes mode: {e}") from e
@@ -2447,12 +2110,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 cfg = load_config(path=None)
                 if not cfg:
-                    raise RuntimeError("Hermes mode requires a loaded polygraph config. "
+                    raise RuntimeError("Herme mode requires a loaded polygraph config. "
                                        "Set HERMES_HOME environment variable or pass --config path.")
-                # Prefer cfg.model_default; fall back to model_alias which was
-                # already resolved from the profile config by
-                # _resolve_model_config_and_plugins() above.
-                model_default = getattr(cfg, 'model_default', None) or model_alias
+                model_default = getattr(cfg, 'model_default', None)
                 model_base_url = getattr(cfg, 'model_base_url', base_url) if hasattr(cfg, 'model_base_url') else base_url
             except (ImportError, AttributeError, RuntimeError) as e:
                 raise RuntimeError(f"Failed to load polygraph config for Hermes isolation: {e}") from e
@@ -2477,57 +2137,34 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.hermes_mode:
             from polygraph_app.hermes import isolate_test_profile, ProfileIsolationContext
-            from polygraph_app.hermes_cli import HermesCLIChatClient
-
-            # Resolve the source profile identity: CLI flag -> env -> default.
-            source_profile = (
-                args.source_profile
-                or os.environ.get("POLYGRAPH_HERMES_SOURCE_PROFILE")
-                or "bubo"
-            )
-
             try:
-                # Clone the source profile into an isolated test context.
-                # The clone lands under the CLI's profiles home
-                # (<profiles_home>/<clone_id>) unless HERMES_WORKDIR overrides it.
-                workdir_override = os.environ.get("HERMES_WORKDIR") or None
+                # Clone source profile and create isolated test context
                 profile_ctx = isolate_test_profile(
-                    source_profile=source_profile,
-                    workdir=workdir_override,
+                    source_profile=model_base_url.split("/")[-1] if model_base_url else "bubo",
+                    workdir=os.environ.get("HERMES_WORKDIR", os.path.expanduser("~/.hermes/kanban/workspaces")),
                 )
             except Exception as e:
                 print(f"[polygraph] Profile isolation failed: {e}", file=sys.stderr)
                 return 1
             
-            # SC #1: route every test prompt through the REAL Hermes CLI
-            # (agent-runtime subprocess), not a bare httpx model POST. The
-            # client pins HERMES_HOME/HERMES_PROFILE to the clone per-subprocess.
-            #
-            # A single oneshot agent turn is a full agent loop (config/skill/
-            # memory load + one or more model calls), not a bare completion, so
-            # it is much slower than a raw-endpoint request. Observed ~490s for a
-            # trivial prompt against a remote ollama endpoint. Enforce a floor
-            # well above the raw-endpoint timeout so one slow turn is not
-            # misreported as a timeout. Raw mode keeps `effective_timeout`.
-            hermes_timeout = max(int(effective_timeout), 1200)
-            client = HermesCLIChatClient(
-                profile_ctx=profile_ctx,
-                timeout=hermes_timeout,
+            client = ModelClient(
+                base_url=profile_ctx.isolated_base_url,
+                model=model_default,
+                api_key=api_key,
+                provider=api_mode or "ollama",
+                request_timeout=effective_timeout,
             )
-
-            # Verification evidence: identity + exact invocation (redacted).
-            print(f"[hermes] source profile : {source_profile}")
-            print(f"[hermes] clone profile  : {profile_ctx.clone_id}")
-            print(f"[hermes] clone workdir  : {profile_ctx.workdir}")
-            print(f"[hermes] model/provider : {client.provider}/{client.model}")
-            print(f"[hermes] cli command    : {client.describe_command('<polygraph-test-prompt>')}")
+            
+            # Use isolated workdir for Hermes mode
+            if profile_ctx.workdir:
+                os.environ["HERMES_HOME"] = profile_ctx.workdir
         
         else:
             client = ModelClient(
                 base_url=base_url,
                 model=model_default,
                 api_key=api_key,
-                provider=provider_name,
+                provider=api_mode or "ollama",
                 request_timeout=effective_timeout,
             )
         
@@ -2639,33 +2276,17 @@ def main(argv: list[str] | None = None) -> int:
                     if level_invalid:
                         print(f"  [INVALID] Gates failed at level {m.level}")
 
-            # SC #5: clean up the isolated clone on the concurrency + hermes path
-            _cleanup_hermes_clone(profile_ctx)
-            return 0
-
         else:  # Sequential mode (concurrency_level == 1 or not set)
             # Ensure asyncio is explicitly imported for sequential execution
             import asyncio
             exit_code = asyncio.run(runner.run())
-            # Polygraph #14: run validation mode (curated examples → confusion matrix)
-            if args.validation_mode:
-                _run_validation_mode(client, args)
-            # Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report and
-            # fold its CI exit-code contract into the run's exit code (PASS→0,
-            # non-PASS→1). OR'd so a stricter spec FAIL also forces a non-zero exit.
-            if args.spec_report:
-                spec_exit = _emit_spec_report(runner, args)
-                exit_code = exit_code | spec_exit
-            _cleanup_hermes_clone(profile_ctx)  # SC #5: zero leftover test profiles
             return exit_code
     
     except KeyboardInterrupt:
         print("\n[polygraph] Interrupted by user", file=sys.stderr)
-        _cleanup_hermes_clone(profile_ctx)  # SC #5: best-effort cleanup on interrupt
         return 3
     except Exception as exc:
         print(f"\n[polygraph] Fatal error: {exc}", file=sys.stderr)
-        _cleanup_hermes_clone(profile_ctx)  # SC #5: best-effort cleanup on failure
         return 3
 
 
