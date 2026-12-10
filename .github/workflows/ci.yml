@@ -104,8 +104,9 @@ jobs:
         run: |
           echo "=== NUP-4: NOMAD Compose Diff Verification ==="
           
-          upstream="~/Projects/Pithos/nomad/upstream/management_compose.yaml"
-          pithos="~/Projects/Pithos/nomad/compose.yml"
+          # Use env vars for fixture paths (set by caller or defaults to repo-relative)
+          upstream="${UPSTREAM_COMPOSE:-nomad/upstream/management_compose.yaml}"
+          pithos="${PITHOS_COMPOSE:-nomad/compose.yml}"
           
           if [ -f "$upstream" ]; then
             echo "[PASS] Upstream fixture exists: $upstream"
@@ -134,7 +135,6 @@ jobs:
             echo "Services in upstream:"
             grep "^    -.*service:" "$upstream" 2>/dev/null | head -10 || true
           fi
-      
       - name: Verify deployed file integrity
         run: |
           deploy_dir="/opt/project-nomad/"
