@@ -77,19 +77,47 @@ SWAP_FSTAB_ENTRY = "swapfile"
 
 
 def backup_file(path: str, backup_dir: str) -> bool:
-    """Back up a file to the state backup directory if it exists.
+    """Back up a file to the state backup directory with path mirroring.
+
+    Backs up files while preserving directory structure under backup_dir.
+    This prevents collision when files from different paths have same basename.
 
     Returns True if backup was created, False if source doesn't exist.
     """
     source = Path(path)
     if not source.exists():
         return False
-    backup_dir_path = Path(backup_dir)
+    
+    # Normalize backup_dir for consistent path joining
+    norm_backup_dir = os.path.normpath(backup_dir).replace(os.sep, "/")
+
+    if not source.is_absolute():
+        # Relative path - make it absolute relative to current dir
+        source_abs = os.path.abspath(path)
+        # Compute relative from tmpdir base (before /backups)
+        if norm_backup_dir.endswith("/backups"):
+            backup_parent = norm_backup_dir[:-8]  # strip "/backups"
+            rel_path = os.path.relpath(source_abs, start=backup_parent).replace(os.sep, "/")
+        else:
+            rel_path = os.path.relpath(source_abs, start="/").replace(os.sep, "/")
+    else:
+        # Absolute path - compute relative from tmpdir base
+        if norm_backup_dir.endswith("/backups"):
+            backup_parent = norm_backup_dir[:-8]
+            rel_path = os.path.relpath(source, start=backup_parent).replace(os.sep, "/")
+        else:
+            rel_path = os.path.relpath(source, start="/").replace(os.sep, "/")
+
+    # Create backup directory structure
+    backup_dir_path = Path(norm_backup_dir)
     backup_dir_path.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_dir_path / source.name
+
+    # Build destination using relative path structure  
+    backup_path = backup_dir_path / rel_path if rel_path else backup_dir_path
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
+    
     shutil.copy2(str(source), str(backup_path))
     return True
-
 
 def restore_file(path: str, backup_dir: str) -> bool:
     """Restore a file from the backup directory.
