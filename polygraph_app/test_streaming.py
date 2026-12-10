@@ -160,7 +160,7 @@ async def test_metrics_collection():
     metrics = StreamMetrics(
         t_send=t_send,
         ttft_content=1.5,
-        ttft_ms=2.0,
+        ttft_any=2.0,
         t_done=10.0,
         e2e=10.0,
         http_status=200,
@@ -174,6 +174,8 @@ async def test_metrics_collection():
     assert metrics.e2e == 10.0
     assert metrics.http_status == 200
     assert metrics.error_class == "none"
+    assert metrics.is_complete is True
+    assert metrics.success is True
     
     print(f"✓ test_metrics_collection passed")
 
