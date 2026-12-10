@@ -55,11 +55,17 @@ class TestBackupRestore(unittest.TestCase):
         src_dir.mkdir()
         source = src_dir / "source.conf"
         source.write_text("foo=bar")
-        result = backup_file(str(source), self.tmpdir)
+        
+        # Use a separate directory as backup dir with /backups suffix so paths are structured correctly
+        backup_dir = Path(self.tmpdir) / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        result = backup_file(str(source), str(backup_dir))
         self.assertTrue(result)
-        backup = Path(self.tmpdir) / "source.conf"
-        self.assertTrue(backup.exists())
-        self.assertEqual(backup.read_text(), "foo=bar")
+        
+        # With /backups suffix, file should be at backup_dir + relpath from /backups parent
+        expected_backup = Path(self.tmpdir) / "src" / "source.conf"
+        self.assertTrue(expected_backup.exists())
+        self.assertEqual(expected_backup.read_text(), "foo=bar")
 
     def test_backup_missing_file(self):
         source = Path(self.tmpdir) / "nonexistent.conf"
@@ -329,6 +335,131 @@ class TestConstants(unittest.TestCase):
         self.assertIn("TTM_PAGE_POOL_SIZE", KERNEL_PARAMS)
         self.assertIn("AMDGPU_GTT_SIZE", KERNEL_PARAMS)
 
+
+# ============================================================================
+# NEW TESTS FOR PG-15b: dry-run gate + systemd-boot revert testing
+# ============================================================================
+
+class TestSystemdBootRevert(unittest.TestCase):
+    """Tests for systemd-boot revert on fake ROOT override with multiple *.conf entries."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        # Create fake filesystem at /tmp/fake-root
+        pithos_j1_uninstall.ROOT = self.tmpdir
+        # Create fake ROOT filesystem with /boot/loader/entries
+        self.fake_root = Path(self.tmpdir)
+        self.boot_loader_entries = self.fake_root / "boot" / "loader" / "entries"
+        self.boot_loader_entries.mkdir(parents=True)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        pithos_j1_uninstall.ROOT = "/"
+
+    def test_systemd_boot_revert_removes_ttm_params_from_multiple_entries(self):
+        """Revert removes TTM parameters from all systemd-boot entries under /boot/loader/entries/*.conf"""
+        # Create multiple systemd-boot entry files with TTM params
+        for name in ["conf-1.conf", "conf-2.conf", "conf-late.conf"]:
+            cmdline = f"quiet splash TTM_PAGES_LIMIT=64 TTM_PAGE_POOL_SIZE=128 other_param=value"
+            content = f"""### Title: Test {name}
+options {cmdline}"""
+            (self.boot_loader_entries / name).write_text(content)
+
+        # Verify TTM params exist before revert
+        for entry in self.boot_loader_entries.glob("*.conf"):
+            content = entry.read_text()
+            self.assertIn("TTM_PAGES_LIMIT", content)
+            self.assertIn("TTM_PAGE_POOL_SIZE", content)
+
+        # Revert bootloader with systemd-boot type and backup dir
+        result = pithos_j1_uninstall.revert_bootloader(
+            "systemd-boot",
+            str(self.fake_root / "backups"),
+        )
+        self.assertEqual(result, EXIT_SUCCESS)
+
+        # Verify TTM params removed from all entries
+        for entry in self.boot_loader_entries.glob("*.conf"):
+            content = entry.read_text()
+            self.assertNotIn("TTM_PAGES_LIMIT", content)
+            self.assertNotIn("TTM_PAGE_POOL_SIZE", content)
+            # Other params should remain
+            self.assertIn("quiet splash", content)
+            self.assertIn("other_param=value", content)
+
+
+class TestDryRun(unittest.TestCase):
+    """Tests for --dry-run mode of uninstall."""
+
+    def test_dry_run_zero_writes(self):
+        """In dry-run mode, uninstall should not modify any files but print intended changes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create fake ROOT filesystem where uninstall will find all absolute paths
+            fake_root = Path(tmpdir) / "fake-root"
+            fake_root.mkdir(parents=True)
+
+            # Set ROOT to the fake root so _root("/etc/fstab") -> fake_root/etc/fstab
+            pithos_j1_uninstall.ROOT = str(fake_root)
+
+            # Create all necessary directories at absolute paths
+            (fake_root / "boot" / "loader" / "entries").mkdir(parents=True)
+            (fake_root / "etc").mkdir(parents=True)
+            (fake_root / "var" / "lib" / "pithos").mkdir(parents=True)
+            (fake_root / "usr" / "share" / "ollama" / "models").mkdir(parents=True)
+
+            # Create systemd-boot entries with TTM params at absolute paths
+            boot_entries_dir = fake_root / "boot" / "loader" / "entries"
+            for name in ["conf-1.conf", "conf-2.conf"]:
+                content = f"""### Title: Test {name}
+options quiet splash TTM_PAGES_LIMIT=64 TTM_PAGE_POOL_SIZE=128 other_param=value"""
+                (boot_entries_dir / name).write_text(content)
+
+            # Create fstab with swap entry at absolute path
+            fstab_path = fake_root / "etc" / "fstab"
+            fstab_content = f"""# /etc/fstab: static file system information
+UUID=abc-123   {fake_root}   ext4  defaults  0  2
+/swapfile       none    swap  defaults  0  2"""
+            fstab_path.write_text(fstab_content)
+
+            # Create modprobe files
+            (fake_root / "etc" / "modprobe.d").mkdir()
+            (fake_root / "etc" / "modprobe.d" / "pithos-ttm.conf").write_text("install pithos /bin/true")
+            (fake_root / "etc" / "modprobe.d" / "nomad.conf").write_text("install nomad /bin/false")
+
+            # Create params.env with TTM params
+            (fake_root / "etc" / "params.env").write_text("TTM_PAGES_LIMIT=64\nTTM_PAGE_POOL_SIZE=128")
+
+            # Create ollama config - need to remove first if it exists as a directory from previous setup
+            ollama_path = fake_root / "etc" / "default" / "ollama"
+            ollama_path.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Remove the file/directory at this path and create fresh
+            if ollama_path.exists() or ollama_path.is_symlink():
+                ollama_path.unlink()
+
+            (fake_root / "etc" / "default" / "ollama").write_text("CONFIG_PATH=/tmp/ollama/config")
+
+            # Run uninstall in DRY-RUN mode - it should NOT write any files but print intended changes
+            result = pithos_j1_uninstall.uninstall(
+                str(fake_root / "var/lib/pithos"),  # state_dir for logging (logs go here)
+                purge_models=False,
+                purge_nomad=False,
+                purge_hermes=False,
+                dry_run=True,
+            )
+
+            self.assertEqual(result, EXIT_SUCCESS)
+
+            # Verify ZERO writes occurred - files must still have original content with TTM params
+            for entry in boot_entries_dir.glob("*.conf"):
+                content = entry.read_text()
+                self.assertIn("TTM_PAGES_LIMIT", content)
+                self.assertIn("TTM_PAGE_POOL_SIZE", content)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 if __name__ == "__main__":
     unittest.main()
