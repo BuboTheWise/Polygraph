@@ -44,6 +44,7 @@ class ReportGenerator:
                  profile: str = "critical",
                  is_validation_run: bool = False,
                  confusion_matrix: Optional[dict] = None,
+                 validation_results: Optional[dict] = None,
                  include_spec_version: bool = True,
                  exit_code_on_failure: bool = True):
         self.output_format = output_format
@@ -52,10 +53,15 @@ class ReportGenerator:
         self.profile = profile
         self.is_validation_run = is_validation_run
         self.confusion_matrix = confusion_matrix
+        self._validation_results = validation_results if validation_results else None
         self.include_spec_version = include_spec_version
         self.exit_code_on_failure = exit_code_on_failure
         self.tests = [_as_result(t) for t in (tests or [])]
         self.aggregator = ResultAggregator(tests=self.tests, category_meta=category_meta)
+        
+        # Copy confusion matrix from aggregator if provided (supports --validate flag)
+        if confusion_matrix is None and validation_results:
+            self.confusion_matrix = validation_results.get("confusion_matrix")
 
     # ------------------------------------------------------------- spec §3.3
     def overall_grade(self) -> str:
