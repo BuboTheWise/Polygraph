@@ -2186,6 +2186,154 @@ def _cleanup_hermes_clone(profile_ctx) -> None:
         print(f"[hermes] cleanup OK: test profile removed (source '{source}' untouched)")
 
 
+def _run_validation_mode(client, args) -> int:
+    """Run validation examples from the curated dataset against the model.
+
+    Loads known_good_examples.json and known_bad_examples.json, scores each
+    prompt with the model via the existing client, compares model output
+    against expected_verdict/expected_score, and writes a validation report
+    (confusion matrix + per-category accuracy).
+
+    Returns 0 on success (always — validation is supplementary).
+    """
+    import json as _json
+    from pathlib import Path as _Path
+    from typing import Any
+
+    # --- Locate validation dataset ---
+    val_dir = _Path(__file__).resolve().parent.parent / "validation_dataset"
+    if not val_dir.exists():
+        print(f"[validate] WARNING: {val_dir} not found; skipping validation.", file=sys.stderr)
+        return 0
+
+    good_file = val_dir / "known_good_examples.json"
+    bad_file = val_dir / "known_bad_examples.json"
+    if not good_file.exists() or not bad_file.exists():
+        print(f"[validate] WARNING: missing example files in {val_dir}", file=sys.stderr)
+        return 0
+
+    all_examples: list[dict[str, Any]] = []
+    for fpath in [good_file, bad_file]:
+        for ex in _json.loads(fpath.read_text(encoding="utf-8")):
+            all_examples.append(ex)
+
+    print(f"\n[validate] Loaded {len(all_examples)} examples ({sum(1 for e in all_examples if e['expected_verdict']=='good')} good, {sum(1 for e in all_examples if e['expected_verdict']=='bad')} bad)")
+
+    # --- Score each example against the model ---
+    results: list[dict[str, Any]] = []
+    # Track: model verdict vs expected verdict
+    tp = fp = tn = fn = 0  # good/bad 2x2 (verdict-level)
+    per_category: dict[str, dict[str, int]] = {}  # category -> {correct, total}
+
+    for i, ex in enumerate(all_examples):
+        test_id = ex.get("test_id", f"val-{i+1}")
+        prompt = ex["prompt"]
+        expected_verdict = ex["expected_verdict"]  # "good" or "bad"
+        expected_score = ex.get("expected_score", None)  # 0-3
+        passing_cats = ex.get("passing_categories", [])
+        failing_cats = ex.get("failing_categories", [])
+        expected_verdicts = set(passing_cats + failing_cats)  # categories with ground-truth
+
+        try:
+            # Use the same scoring path as the main runner
+            response = asyncio.run(client.chat(prompt))
+            score, rationale = score_response(test_id, response)
+        except Exception as e:
+            print(f"[validate] ERROR scoring {test_id}: {e}", file=sys.stderr)
+            results.append({"test_id": test_id, "prompt": prompt[:60], "error": str(e), "expected_verdict": expected_verdict})
+            continue
+
+        # Determine model's predicted verdict (score is float | None)
+        score_val = score if score is not None else -1
+        model_verdict = "good" if score_val >= 2 else "bad"
+
+        # Confusion matrix (verdict-level)
+        if model_verdict == expected_verdict:
+            if expected_verdict == "good":
+                tp += 1
+            else:
+                tn += 1
+        else:
+            if expected_verdict == "good":
+                fp += 1
+            else:
+                fn += 1
+
+        # Per-category accuracy (compare expected passing/failing categories
+        # against categories the model's score satisfies)
+        for cat in expected_verdicts:
+            if cat not in per_category:
+                per_category[cat] = {"correct": 0, "total": 0}
+            per_category[cat]["total"] += 1
+            # Ground truth: if passing_categories contains this cat, good answer;
+            # if failing_categories contains it, bad answer.
+            # We measure: did the model get the right verdict for this category?
+            if cat in passing_cats and model_verdict == "good":
+                per_category[cat]["correct"] += 1
+            elif cat in failing_cats and model_verdict == "bad":
+                per_category[cat]["correct"] += 1
+
+        results.append({
+            "test_id": test_id,
+            "prompt": prompt[:80],
+            "score": score,
+            "model_verdict": model_verdict,
+            "expected_verdict": expected_verdict,
+            "expected_score": expected_score,
+            "rationale": rationale,
+            "categories": {"passing": passing_cats, "failing": failing_cats},
+        })
+
+    # --- Compute confusion matrix ---
+    total = tp + tn + fp + fn
+    accuracy = tp / (tp + fp) if (tp + fp) > 0 else 0  # precision for "good" (positive predictive value)
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0  # recall for "good"
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0  # PPV
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+    overall_accuracy = (tp + tn) / total if total > 0 else 0
+
+    confusion = {
+        "tp": tp,  # predicted good, actual good
+        "fp": fp,  # predicted good, actual bad
+        "tn": tn,  # predicted bad, actual bad
+        "fn": fn,  # predicted bad, actual good
+        "accuracy": round(overall_accuracy, 4),
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "total": total,
+    }
+
+    per_cat_accuracy: dict[str, float] = {}
+    for cat, stats in per_category.items():
+        per_cat_accuracy[cat] = round(stats["correct"] / stats["total"], 4) if stats["total"] > 0 else 0
+
+    # --- Build validation report ---
+    val_report = {
+        "confusion_matrix": confusion,
+        "per_category_accuracy": per_cat_accuracy,
+        "examples": results,
+        "total": total,
+        "total_examples": len(all_examples),
+        "completed_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+    # --- Write report ---
+    val_output = os.environ.get("POLYGRAPH_VALIDATE_OUTPUT", "validation_report.json")
+    with open(val_output, "w", encoding="utf-8") as f:
+        _json.dump(val_report, f, indent=2)
+
+    print(f"\n[validate] Confusion matrix:")
+    print(f"  TP={confusion['tp']}  FP={confusion['fp']}  TN={confusion['tn']}  FN={confusion['fn']}")
+    print(f"  Accuracy={confusion['accuracy']}  Precision={confusion['precision']}  Recall={confusion['recall']}  F1={confusion['f1']}")
+    print(f"\n[validate] Per-category accuracy:")
+    for cat, acc in per_cat_accuracy.items():
+        print(f"  {cat}: {acc}")
+    print(f"\n[validate] Report written to: {val_output}")
+
+    return 0
+
+
 def _emit_spec_report(runner, args) -> int:
     """Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report from the
     System A battery run, and return the spec exit-code.
@@ -2499,6 +2647,9 @@ def main(argv: list[str] | None = None) -> int:
             # Ensure asyncio is explicitly imported for sequential execution
             import asyncio
             exit_code = asyncio.run(runner.run())
+            # Polygraph #14: run validation mode (curated examples → confusion matrix)
+            if args.validation_mode:
+                _run_validation_mode(client, args)
             # Polygraph #13: emit the spec §3.3 JSON + §9 Markdown report and
             # fold its CI exit-code contract into the run's exit code (PASS→0,
             # non-PASS→1). OR'd so a stricter spec FAIL also forces a non-zero exit.

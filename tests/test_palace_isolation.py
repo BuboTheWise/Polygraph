@@ -36,10 +36,19 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import memchorus
-from memchorus import MemoryOrchestrator
-from memchorus.hooks import MemChorusHooks
-from memchorus.recall_cli import run_retrieve
+# PG-18 note (2026-12-10): memchorus may be absent in a plain env;
+# guard all imports so the test suite runs clean when memchorus is not installed.
+try:
+    import memchorus
+    from memchorus import MemoryOrchestrator
+    from memchorus.hooks import MemChorusHooks
+    from memchorus.recall_cli import run_retrieve
+except (ImportError, ModuleNotFoundError):
+    memchorus = None  # type: ignore[assignment]
+
+# Skip this entire module when memchorus is not installed (prevents bare `pytest tests/` crash).
+if memchorus is None:
+    pytestmark = pytest.mark.skip("memchorus not installed — palace isolation tests require it")
 
 
 # ---------------------------------------------------------------------------
