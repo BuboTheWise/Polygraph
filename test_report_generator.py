@@ -7,7 +7,9 @@ polygraph_app/reporting/report_generator.py in isolation.
 """
 
 import sys
-sys.path.insert(0, "/home/stefan/.hermes/Projects/Polygraph")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
 
 from polygraph_app.reporting.report_generator import ReportGenerator
 

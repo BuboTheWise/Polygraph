@@ -13,8 +13,9 @@ Output demonstrates the CI-ready JSON output format and human-readable text repo
 import argparse
 import json
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/home/stefan/.hermes/Projects/Polygraph")
+sys.path.insert(0, str(Path(__file__).parent))
 
 
 def main():

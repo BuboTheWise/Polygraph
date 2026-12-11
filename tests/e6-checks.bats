@@ -2,7 +2,7 @@
 # E6 Check Tests for Pithos N.O.M.A.D. update path verification
 # Tests all 8 NUP checks: NUP-1 through NUP-8
 
-load "/home/stefan/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
+load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
 
 @test "E01 - E6 check command is recognized" {
     run python3 ../bin/pithos --help

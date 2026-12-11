@@ -34,9 +34,12 @@ import pytest
 from pathlib import Path
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 # Clean script is at scripts/run_polygraph_clean.py relative to Polygraph repo root
-CLEAN_SCRIPT = "/home/stefan/Projects/Polygraph/scripts/run_polygraph_clean.py"
+CLEAN_SCRIPT = BASE_DIR / "scripts" / "run_polygraph_clean.py"
+
+# Resolve HERMES_HOME to a profile directory for test isolation
+HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes" / "profiles" / "glaux")))
 
 
 @pytest.mark.integration
@@ -45,7 +48,7 @@ def test_battery_run_exits_zero_without_force_fail():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT)],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # Should not have raised (exit 2/3)
@@ -60,7 +63,7 @@ def test_battery_produces_at_least_n_results():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT)],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # Count "completed with status" lines as test results
@@ -79,7 +82,7 @@ def test_battery_result_structure():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT)],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # Polygraph clean outputs plain text log lines, not JSON lines in stdout.
@@ -118,7 +121,7 @@ def test_battery_output_format_json():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT), "--output", "json"],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # All non-empty, non-header lines should be valid JSON objects
@@ -142,7 +145,7 @@ def test_battery_force_fail_exits_one():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT), "--force-fail"],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     assert result.returncode == 1, (
@@ -156,7 +159,7 @@ def test_battery_force_fail_marks_tests_as_skipped():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT), "--force-fail"],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # Polygraph clean outputs plain text for --force-fail. Parse log lines:
@@ -181,7 +184,7 @@ def test_battery_handles_missing_model_gracefully():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT)],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # Accept either PASS (exit 0) or graceful failure (exit 3 with clear message)
@@ -198,7 +201,7 @@ def test_battery_produces_manifest_fields():
     result = subprocess.run(
         [sys.executable, str(CLEAN_SCRIPT), "--output", "json"],
         capture_output=True, text=True, timeout=180, cwd=str(BASE_DIR),
-        env={**dict(os.environ)} | {"HERMES_HOME": "/home/stefan/.hermes/profiles/glaux"},
+        env={**dict(os.environ)} | {"HERMES_HOME": str(HERMES_HOME)},
     )
     
     # The script outputs plain text even with --output json. Look for the report line:
