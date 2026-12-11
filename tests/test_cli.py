@@ -154,7 +154,9 @@ def test_normalize_base_url_empty_defaults_local(raw):
 def _endpoint(base_url) -> str:
     """Reconstruct the endpoint ModelClient.chat() would POST to."""
     client = ModelClient(base_url=base_url, model="test", api_key="")
-    return f"{client.base_url}/chat/completions"
+    # base_url is already canonicalized by normalize_base_url() - don't append /chat/completions
+    return client.base_url
+
 
 
 @pytest.mark.parametrize(
