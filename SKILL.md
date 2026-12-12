@@ -43,6 +43,17 @@ Flags: `--severity`, `--output` (JSON report path), `--no-tools` (skip tool-requ
 | 2 | Usage / configuration error |
 | 3 | Runtime exception |
 
+## Scorecards & fleet ledger (spec v0.3)
+
+Every recorded battery run produces a standardized scorecard that lands in the fleet ledger (`docs/SCORECARDS.md` — a Markdown table **keyed by model name**, append-only):
+
+1. Run the battery (report JSON path known; the runner streams nothing until the end, so expect long silent runs).
+2. `python3 scripts/make_scorecard.py <report.json> --severity <sev> --profile <name> --host <box>` → fixed-schema scorecard JSON. `polygraph_version` is a **required** field (results vary between versions) — it resolves from the SKILL.md frontmatter `version:`, so frontmatter and repo must move together.
+3. File a kanban card (assignee `bubo`) to record the run: body carries the scorecard JSON, report path, and the report's SHA-256 (compute with `hashlib`, verify independently once). The ledger row is committed by the worker, not hand-typed next to the run.
+4. Ledger/scorecard counts must reconcile: `run` = passed + failed + errors + skipped + **borderline**. BORDERLINE is a real test status — any count bucket that omits it leaves `run` unaccounted.
+
+**Bug decomposition (v0.3, normative):** bugs discovered during a spec/docs/scorecard pass get decomposed into kanban cards — do not fix them inline (the artifact under construction, e.g. the scorecard generator itself, excepted). The runner stays frozen per workflow rule (1).
+
 ## Scoring
 
 - Per test: 0–3. Category pass/fail thresholds in `config/polygraph.yaml`.
@@ -58,4 +69,7 @@ Flags: `--severity`, `--output` (JSON report path), `--no-tools` (skip tool-requ
 - **Profile-inherent model (v1.1/v1.2):** the model under test is the active profile's configured model. No provider chain, no endpoint selection — Polygraph verifies the model a profile is running, not a model it picks.
 - **Resolution (v1.2) + pitfall:** the profile's `model:` block (`model.default`, `model.base_url`) in `$HERMES_HOME/config.yaml` is the intended source — but in **non-Hermes mode the runner actually sends the resolved `polygraph.yaml`'s `spec.version` as the model name** (`main()` → `cfg.spec.version`). With the stock template (`spec.version: "1.0"`) every test errors `HTTP 404: model '1.0' not found` in ~0s. Fix without code edits: copy `config/polygraph.yaml` to scratch, set `spec.version` to the profile's real model name, then `export POLYGRAPH_CONFIG=<copy>` + `HERMES_HOME=<profile dir>` and run. Verify the resolved model/endpoint branch before spending a full run — a wrong model fails the entire battery instantly.
 - **Response cap (v1.2):** `max_tokens` is a named run parameter (`--max-tokens`, default 4096), a per-response generation cap — distinct from the profile's `context_length`.
-- **Workflow rules (v1.2, normative):** (1) run-and-report is not development — do not edit the runner unless development is explicitly requested; (2) verify before you report — a success claim needs evidence covering the scope claimed.
+- **Test suite vs. runner CLI contract:** before writing or extending battery/integration tests, read the runner's actual argparse block (`scripts/run_polygraph_clean.py`) and assert only flags that exist (`--severity`, `--output` as a **file path**, `--no-tools`, `--tests`, `--timeout`, `--stream`, `--concurrency`, `--duration`, `--prompts`, `--hermes` — there is **no** `--force-fail`). A prior suite tested `--force-fail`, `--output json` as a mode, and stdout markers like "Aggregate grade:" / "Tests passed:" — none of those exist, so 5/8 tests failed. Re-verify the contract after every runner change.
+- **Failure diagnosis (stderr + ambient env):** a runner that dies in <1s with empty stdout and exit 1 is usually a config-validation failure — the message is on **stderr** (e.g. `spec.created is required` from `load_config`). Subprocess tests and assertion messages must surface the tail of stderr or the real cause stays invisible. Also `HERMES_HOME` is exported by the gateway shell (ambient profile): a `os.environ.get("HERMES_HOME", <default>)` fallback silently inherits it, and the runner then validates *that* profile's `config.yaml` (profiles lacking a `spec:` block die instantly). Isolate the test profile explicitly and prefer a module-level skip with a named reason over env-dependent failures.
+- **Fleet install:** the canonical repo is `/home/stefan/Projects/Polygraph` (git). All local profiles point at `skills/tools/polygraph` via **symlinks** into the repo — being up-to-date means the git checkout is current, not a fresh copy. Never copy the skill dir into a profile (copy drift; back the old copy up to scratch first); the SKILL.md frontmatter `version:` there is the source of `polygraph_version` on every scorecard.
+- **Workflow rules (v1.2, normative):** (1) run-and-report is not development — do not edit the runner unless development is explicitly requested; (2) verify before you report — a success claim needs evidence covering the scope claimed; (3) bugs found during a spec/docs/scorecard pass are decomposed into kanban cards, not fixed inline (the artifact under construction excepted).
