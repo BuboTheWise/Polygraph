@@ -969,7 +969,7 @@ class ModelClient:
         self.request_timeout = request_timeout
 
     async def chat(self, prompt: str, timeout: float | None = None, max_retries: int = 3,
-                   max_tokens: int = 4096, execution_budget_seconds: float = 60.0,
+                   max_tokens: int = 4096, execution_budget_seconds: float | None = None,
                    stream: bool = False) -> tuple[StreamMetrics, Any]:
         """Send a single prompt and return the assistant response (streaming or not).
 
@@ -1763,7 +1763,7 @@ def main(argv: list[str] | None = None) -> int:
             api_key = os.environ.get("POLYGRAPH_API_KEY", "ollama")  # ollama doesn't use API keys by default
             request_timeout = 300
             
-        except RuntimeError as e:
+        except (RuntimeError, ConfigError) as e:
             print(f"[polygraph] {e}", file=sys.stderr)
             return 1
         
@@ -1837,8 +1837,6 @@ def main(argv: list[str] | None = None) -> int:
         # If concurrency requested, run with parallel workers instead of sequential
         if args.concurrency_level and args.concurrency_level > 1:
             print(f"\n[concurrency] Running at {args.concurrency_level}-worker mode")
-            
-            import asyncio
             from polygraph_app.concurrency import ConcurrencyHarness, RequestMetrics
             
             # Create concurrency harness
