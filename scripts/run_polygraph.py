@@ -1153,6 +1153,12 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
 # ---------------------------------------------------------------------------
 
 
+# t_f876f8c3: default retry count for ModelClient.chat() — shared with
+# resolve_execution_budget() so the budget wall stays consistent with the
+# retry policy instead of expiring mid-retry.
+DEFAULT_MAX_RETRIES = 3
+
+
 class ModelClient:
     """Generic HTTP client for OpenAI-compatible chat endpoints."""
 
@@ -1183,8 +1189,8 @@ class ModelClient:
         self.provider = provider
         self.request_timeout = request_timeout
 
-    async def chat(self, prompt: str, timeout: float | None = None, max_retries: int = 3,
-                   max_tokens: int = 4096, execution_budget_seconds: float = 60.0,
+    async def chat(self, prompt: str, timeout: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES,
+                   max_tokens: int = 4096, execution_budget_seconds: float | None = None,
                    stream: bool = False) -> tuple[StreamMetrics, Any]:
         """Send a single prompt and return the assistant response (streaming or not).
 
@@ -1594,6 +1600,48 @@ class ModelClient:
 
 
 
+def resolve_execution_budget(cli_budget: float | None, severity: str, config: Any,
+                             request_timeout: float,
+                             max_retries: int = DEFAULT_MAX_RETRIES) -> float:
+    """Resolve the execution-budget wall (total wall-clock seconds per chat() call).
+
+    t_f876f8c3: the wall used to be a hard-coded 60.0s default inside
+    ModelClient.chat() that no config key or CLI flag could reach. On a cold or
+    slow model (TTFT > 60s, or a first attempt that hit its request timeout and
+    then retried) every test died with
+    ``RuntimeError: Execution budget exceeded (60.0s) after ...s`` before any
+    result could be graded.
+
+    Resolution order:
+      1. ``cli_budget`` (the ``--execution-budget`` flag) — used verbatim.
+      2. Otherwise the larger of:
+         - the per-severity ``timeout_per_test`` from config/polygraph.yaml
+           (critical=60 / balanced=90 / comprehensive=120 / exhaustive=180), and
+         - ``request_timeout * max_retries`` — the natural worst case of the
+           retry policy, so the wall cannot expire before the retry policy has
+           allowed all of its attempts (e.g. a slow-but-successful attempt that
+           consumed the full request timeout).
+
+    Returns a float in seconds; always >= the per-severity config floor when
+    the config defines one.
+    """
+    if cli_budget is not None:
+        return float(cli_budget)
+
+    floor = None
+    try:
+        profile = config.profiles.get(severity)
+        if profile is not None:
+            floor = float(profile.timeout_per_test)
+    except (AttributeError, TypeError, ValueError):
+        floor = None
+
+    retry_budget = float(request_timeout) * max_retries
+    if floor is not None:
+        return max(floor, retry_budget)
+    return retry_budget
+
+
 def _classify_error(exc_type: str) -> str:
     """Classify exception or status into error category for metrics.
     
@@ -1736,8 +1784,9 @@ def compute_overall_grade(results: list, max_error_rate: float | None = None) ->
 
 
 class PolygraphRunner:
-    def __init__(self, client: ModelClient, severity: Severity, output_path: str | None = None, no_tools: bool = False, args: argparse.Namespace | None = None, 
-                 hermes_mode: bool = False, profile_ctx: Optional[ProfileIsolationContext] = None):
+    def __init__(self, client: ModelClient, severity: Severity, output_path: str | None = None, no_tools: bool = False, args: argparse.Namespace | None = None,
+                 hermes_mode: bool = False, profile_ctx: Optional[ProfileIsolationContext] = None,
+                 execution_budget: float | None = None):
         self.client = client
         self.severity = severity
         self.output_path = output_path
@@ -1745,6 +1794,10 @@ class PolygraphRunner:
         self.args = args  # CLI args for streaming support (Stage 4)
         self.hermes_mode = hermes_mode
         self.profile_ctx = profile_ctx
+        # t_f876f8c3: execution-budget wall per chat() call, resolved in main()
+        # from --execution-budget / config (resolve_execution_budget). None =
+        # no wall (the retry policy + request timeout are the loop guards).
+        self.execution_budget = execution_budget
         
         # Stage 6: Skip gateway/cron jobs in Hermes clone mode
         if self.hermes_mode and self.profile_ctx and self.profile_ctx.bank_id:
@@ -1825,7 +1878,10 @@ class PolygraphRunner:
                 t0 = time.monotonic()
                 
                 # Stage 4: Pass streaming flag from CLI args
-                response = await self.client.chat(prompt, stream=self.args.stream if self.args else False)
+                # t_f876f8c3: pass the resolved execution budget (config/CLI)
+                # so the wall is reachable and consistent with --timeout.
+                response = await self.client.chat(prompt, stream=self.args.stream if self.args else False,
+                                                  execution_budget_seconds=self.execution_budget)
                 duration = time.monotonic() - t0
             except Exception as exc:
                 result = TestResult(
@@ -2092,6 +2148,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override request timeout from config (F7: configurable timeout)",
     )
     parser.add_argument(
+        "--execution-budget", type=float, default=None,
+        help="Total wall-clock seconds allowed per chat() call (the execution "
+             "budget wall, t_f876f8c3). Default: the larger of the "
+             "per-severity timeout_per_test from config/polygraph.yaml and "
+             "request_timeout * max_retries, so a slow first attempt plus its "
+             "retries cannot be killed before they were allowed to run.",
+    )
+    parser.add_argument(
         "--stream", action="store_true",
         help="Enable SSE streaming mode for model responses (Stage 4)",
     )
@@ -2236,6 +2300,20 @@ def main(argv: list[str] | None = None) -> int:
 
         # F7: CLI --timeout overrides config value if provided
         effective_timeout = args.timeout if args.timeout is not None else request_timeout
+
+        # t_f876f8c3: resolve the execution-budget wall. Previously a hard-coded
+        # 60.0s default inside ModelClient.chat() that neither --timeout nor
+        # config could reach — on cold/slow models every test died with
+        # "Execution budget exceeded (60.0s) after ...s". Now reachable via
+        # --execution-budget, and by default >= the per-severity
+        # timeout_per_test from config/polygraph.yaml and consistent with the
+        # retry policy (see resolve_execution_budget).
+        execution_budget = resolve_execution_budget(
+            cli_budget=args.execution_budget,
+            severity=args.severity,
+            config=cfg,
+            request_timeout=effective_timeout,
+        )
         
         # Ensure model_default is a valid string - use cfg.model.default fallback if needed
         model_value = model_default
@@ -2293,6 +2371,7 @@ def main(argv: list[str] | None = None) -> int:
             args=args,  # Forward parsed args for streaming support
             hermes_mode=args.hermes_mode,  # Pass Hermes mode flag
             profile_ctx=profile_ctx if args.hermes_mode else None,  # Pass isolation context
+            execution_budget=execution_budget,  # t_f876f8c3: budget wall (config/CLI)
         )
 
         # Override test selection for manual test ID list
