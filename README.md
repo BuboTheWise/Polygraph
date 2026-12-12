@@ -32,6 +32,14 @@ How the runner learns which model to verify — the concrete, testable form of t
 
 The `providers:` map and `provider_chain` in `config/polygraph.yaml` are **superseded** — reference only, not read at run time.
 
+### Battery Config vs. Model Identity (v1.2 — normative)
+
+`POLYGRAPH_CONFIG` selects the **battery configuration** file — severity profiles, category thresholds, timeouts, tool availability. It never selects, overrides, or implies model identity.
+
+- **Model identity** always comes from the active profile's `model:` block (`model.default` → `model.alias`) — per the Resolution Mechanism above.
+- **`spec.version`** is battery versioning metadata: it flows to report provenance (the `include_spec_version` header) only — it is **never a model name** on the wire.
+- The historical workaround for [issue #18](https://github.com/BuboTheWise/polygraph/issues/18) — copying `config/polygraph.yaml`, setting `spec.version` to the real model name, and pointing `POLYGRAPH_CONFIG` at that copy — is **superseded**: `spec.version`-as-model-alias was adjudicated a **slip** (defect), not spec behavior. Ruling + post-ruling spec: [`docs/specs/model-identity.md`](docs/specs/model-identity.md) (commit `b6edfea`); code conformance: `f993145`.
+
 ### Response Cap (v1.2)
 
 `max_tokens` is a **per-response generation cap**, not the model's context window. It is a *named, documented run parameter* (default `4096`), tunable via the `--max-tokens` run flag — it is **not** an identity flag and must not be confused with the profile's `context_length` (e.g. `65536` on the Ollama profiles). Raising it is a deliberate spec/run decision, not a hidden constant, and it never selects a model.
@@ -58,6 +66,8 @@ python3 scripts/run_polygraph.py --severity comprehensive
 # Output JSON to file for CI integration
 python3 scripts/run_polygraph.py --severity exhaustive --output results.json
 ```
+
+> **Identity boundary:** the model tested is whatever the active Hermes profile runs. `POLYGRAPH_CONFIG` selects only the battery config (severity, thresholds, timeouts) — never the model — and `spec.version` is provenance metadata, never a model name. See Operating Model → *Battery Config vs. Model Identity*; [issue #18](https://github.com/BuboTheWise/polygraph/issues/18) (ruling in `docs/specs/model-identity.md`, commit `b6edfea`).
 
 ## Test Categories
 
