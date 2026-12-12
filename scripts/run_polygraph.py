@@ -36,6 +36,7 @@ import json
 import os
 import re
 import sys
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -242,11 +243,36 @@ def asdict(obj):
         return result
 
 
+def _read_profile_model_block(config_path: str | None) -> dict:
+    """Read the top-level `model:` block (alias/default, base_url, api_mode)
+    from the profile's config.yaml. Returns {} when unavailable — callers fall
+    back to provider_chain. Per v1.2 this block is the model source of truth."""
+    if not config_path or not os.path.exists(config_path):
+        return {}
+    try:
+        import yaml
+        with open(config_path) as f:
+            data = yaml.safe_load(f) or {}
+    except Exception as e:
+        print(f"[polygraph] model-block read warning: {e}", file=sys.stderr)
+        return {}
+    block = data.get("model")
+    return block if isinstance(block, dict) else {}
+
+
 def _resolve_model_config_and_plugins():
     """Resolve model configuration and wire plugins (Stage 3)."""
     hermes_home = os.environ.get("HERMES_HOME") or "."
     config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else None
-    
+
+    # Bind all resolution locals before any branch so no path can leave them
+    # unbound (regression t_da8b6c49: when load_config() SUCCEEDED, the old
+    # normalization below read base_url/api_mode, which were only assigned in
+    # the except branch -> UnboundLocalError -> instant exit 3).
+    model_alias = ""
+    base_url = ""
+    api_mode = "ollama"
+
     try:
         cfg = load_config(path=config_path)
     except (FileNotFoundError, ConfigError, RuntimeError) as e:
@@ -303,10 +329,28 @@ def _resolve_model_config_and_plugins():
             # No profile config found - fail loudly
             raise RuntimeError("No active model available: HERMES_HOME/config.yaml not found or missing 'model' section")
 
-    # Use spec.version as model_alias (conformance to P1 v1.2)
-    model_alias = str(cfg.spec.version) if hasattr(cfg.spec, 'version') else model_alias
-    base_url = cfg.model_base_url if hasattr(cfg, 'model_base_url') else base_url
-    api_mode = cfg.spec_version if hasattr(cfg, 'spec_version') and cfg.spec_version != "ollama" else api_mode
+    else:
+        # load_config() succeeded: cfg is a real PolygraphConfig. It carries
+        # no model fields at top level (no model_base_url / spec_version), so
+        # resolve exactly like the fallback branch: the profile `model:` block
+        # is the v1.2 source of truth; provider_chain is reference-only.
+        profile_model = _read_profile_model_block(config_path)
+        model_alias = profile_model.get("alias") or profile_model.get("default") or model_alias
+        base_url = profile_model.get("base_url") or base_url
+        api_mode = profile_model.get("api_mode") or api_mode
+        if not model_alias and cfg.provider_chain:
+            model_alias = str(cfg.provider_chain[0].model) or model_alias
+        if not base_url and cfg.provider_chain:
+            base_url = cfg.provider_chain[0].base_url or base_url
+        if not model_alias:
+            raise RuntimeError(
+                f"Config at {config_path} loaded, but no model is resolvable: "
+                f"add a top-level 'model' block (default/alias + base_url) "
+                f"or a non-empty 'provider_chain'."
+            )
+        if not base_url:
+            print("[polygraph] WARNING: No base_url in config; defaulting to http://localhost:11434/v1", file=sys.stderr)
+            base_url = "http://localhost:11434/v1"
 
     # Build effective_config with minimal fields (secrets already redacted by load_config)
     now = datetime.now().isoformat()  # Compute timestamp after all config resolution
@@ -2171,8 +2215,12 @@ def main(argv: list[str] | None = None) -> int:
             # Non-Hermes mode - extract model from existing config (existing polygraph_config handles this)
             try:
                 cfg = load_config(path=None)
-                model_default = str(cfg.spec.version) if hasattr(cfg.spec, 'version') else None
-                model_base_url = getattr(cfg, 'model_base_url', base_url) if hasattr(cfg, 'model_base_url') else base_url
+                # v1.2: the model under test is the resolved profile model
+                # (from $HERMES_HOME/config.yaml's `model:` block). The stock
+                # polygraph.yaml spec.version ("1.0") is a spec label, not a
+                # model name — sending it as `model` in every request 404s.
+                model_default = model_alias or (str(cfg.spec.version) if hasattr(cfg.spec, 'version') else None)
+                model_base_url = base_url
             except (ImportError, AttributeError, RuntimeError) as e:
                 raise RuntimeError(f"Failed to load polygraph config for non-Hermes mode: {e}") from e
         else:
@@ -2356,6 +2404,9 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     except Exception as exc:
         print(f"\n[polygraph] Fatal error: {exc}", file=sys.stderr)
+        # t_da8b6c49: this path previously printed the bare message only, which
+        # hid the real stack behind an uninformative one-liner.
+        traceback.print_exc()
         return 3
 
 
