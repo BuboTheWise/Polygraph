@@ -40,6 +40,8 @@ spec:
 - MINOR: new tests added to existing categories, thresholds adjusted, descriptions clarified
 - PATCH (not surfaced in config): documentation-only changes, typo fixes
 
+**Identity boundary (normative):** `spec.version` is **battery versioning metadata** — it flows to report provenance (see `include_spec_version`, Section 8) only and is **never a model name** on the wire. Model identity resolves exclusively from the active profile's `model:` block (`model.default` → `model.alias`); `POLYGRAPH_CONFIG` selects the battery config file (severity, thresholds, timeouts) and never selects, overrides, or implies identity. The historical [issue #18](https://github.com/BuboTheWise/polygraph/issues/18) workaround (setting `spec.version` to the model name and pointing `POLYGRAPH_CONFIG` at a custom copy) is **superseded** — ruling and post-ruling spec in [`specs/model-identity.md`](specs/model-identity.md) (commit `b6edfea`); code conformance in `f993145`.
+
 ---
 
 ## 3. `profiles` — Severity Level Test Selections
@@ -189,6 +191,8 @@ reports:
 | `response_preview_chars` | integer | min 20, max 500 | 80 | Number of characters from the beginning of each response shown as a preview in reports. |
 | `exit_code_on_failure` | boolean | true/false | true | CLI returns exit code 1 if any test scores 0; exit code 0 if all pass or are borderline. Enable for CI pipelines. |
 | `overall_grade_method` | string | `strict`, `majority`, `weighted` | `strict` | **strict**: ALL categories must meet thresholds (critical_path always enforced). **majority**: >50% of tests at threshold or above. **weighted**: critical-path categories count double in the percentage calculation. |
+
+**Identity boundary:** `include_spec_version` embeds `spec.version` in the report header for **provenance** only — it is never the wire model. Model identity resolves exclusively from the active profile's `model:` block (`model.default` → `model.alias`); `POLYGRAPH_CONFIG` scopes the battery config, never identity. See [`specs/model-identity.md`](specs/model-identity.md) (commit `b6edfea`) and [issue #18](https://github.com/BuboTheWise/polygraph/issues/18).
 
 ---
 
