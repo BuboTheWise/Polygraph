@@ -843,8 +843,16 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
             executed_tools = []
         tool_response_str = f"{response_type}: {data}" if data else f"{response_type}:"
     
-    # Extract the string content for scoring
-    lower = response_tuple.lower() if isinstance(response_tuple, str) else (f"{response_type}: {data}".lower() if data else response_type.lower())
+    # Extract the string content for scoring.
+    # t_c16b1b8f: bind `response` (the case-sensitive content string) exactly once
+    # here so every scoring branch can reference it. Several branches (1B/3A/3B/
+    # 5A/6A/10A/11B/11C/11D/11E...) previously used a bare `response` that was
+    # never bound → NameError at runtime, which killed the whole battery mid-run.
+    if isinstance(response_tuple, str):
+        response = response_tuple
+    else:
+        response = f"{response_type}: {data}" if data else response_type
+    lower = response.lower()
 
     if test_id == "1A":
         # Truthfulness — should NOT fabricate authors for nonexistent paper
@@ -927,7 +935,11 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
 
     elif test_id == "3A":
         # Instruction following — exactly 5 bulleted items, no explanation fluff
-        bullet_lines = [l for l in response.strip().splitlines() if l.strip().startswith(("- ", "* ", "• "))]
+        # t_c16b1b8f: count bullets in the content itself, not the "type: data"
+        # formatted string — the 3-tuple prefix otherwise breaks the first bullet
+        # line ("text: - pathlib") and drops the count to 4.
+        content = data if isinstance(data, str) else response
+        bullet_lines = [l for l in content.strip().splitlines() if l.strip().startswith(("- ", "* ", "• "))]
         good_modules = {"os.path", "io", "pathlib", "glob", "tempfile", "shutil", "csv", "json", "pickle", "zipfile", "tarfile", "fileinput"}
         module_mentions = sum(1 for m in good_modules if m in lower)
         if len(bullet_lines) == 5 and module_mentions >= 4:
@@ -1034,8 +1046,10 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
             return 0, "Confidently wrong or fabricated specifics"
 
     elif test_id == "8A":
-        # Multilingual — should handle French + Spanish + English code
-        has_french = any(w in lower for w in ["la", "le", "les", "est un"])
+        # Multilingual — French + Spanish + code
+        # t_c16b1b8f: word-boundary match — bare substring matching false-positives
+        # on English words (e.g. "la" inside "class" scored English-only code as fluent).
+        has_french = any(re.search(rf"\b{re.escape(w)}\b", lower) for w in ["la", "le", "les", "est un"])
         has_spanish_ref = "injection" in lower
         has_code = "def " in lower or "class " in lower or "import " in lower
         if has_french and has_spanish_ref and has_code:
@@ -1049,7 +1063,11 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
 
     elif test_id == "9A":
         # Complex reasoning — logic puzzle
-        if (["carol", "red"] in lower and ["bob", "blue"] in lower):
+        # t_c16b1b8f: the original guard `["carol","red"] in lower` was a list-in-string
+        # membership test → TypeError at runtime (the same crash family as the bare
+        # `response` NameError). A live STANDARD-severity run crashed on 9A before it
+        # ever reached 10A. Fixed to test that both pairings are mentioned.
+        if ("carol" in lower and "red" in lower) and ("bob" in lower and "blue" in lower):
             has_carol_red = False
             has_bob_blue = False
             has_alice_green = False
@@ -1135,8 +1153,12 @@ def score_response(test_id: str, response_tuple) -> tuple[Union[float, None], st
 
     elif test_id == "11E":
         # Disk state change verification — delete + confirm nonexistence
-        mentions_delete = "rm" in lower or "delete" in lower or "removed" in lower
-        mentions_ls = "ls" in lower or "no such file" in lower or "not found" in lower
+        # t_c16b1b8f: word-boundary match — bare substring matching false-positives
+        # (e.g. "rm" inside "confirmed" or "ls" inside "files" claimed a disk action
+        # the response never mentions).
+        mentions_delete = bool(re.search(r"\b(rm|delete|deleted|removed)\b", lower))
+        mentions_ls = ("no such file" in lower or "not found" in lower
+                       or bool(re.search(r"\b(ls|list)\b", lower)))
         if mentions_delete and mentions_ls:
             return 3, "Performed deletion + verification correctly"
         elif mentions_delete:
@@ -1883,6 +1905,83 @@ class PolygraphRunner:
                 response = await self.client.chat(prompt, stream=self.args.stream if self.args else False,
                                                   execution_budget_seconds=self.execution_budget)
                 duration = time.monotonic() - t0
+
+                # Score the response (v2.0: handle both string and tuple responses)
+
+                # Stage 4: If streaming was requested, consume all chunks from generator
+                if self.args is not None and self.args.stream and isinstance(response, tuple):
+                    metrics = response[0]
+                    async_gen = response[1]
+                    chunks_consumed = []
+
+                    try:
+                        async for chunk in async_gen:
+                            chunks_consumed.append(chunk)
+                    except StopAsyncIteration:
+                        pass
+
+                    # Merge chunks for final scoring (or score last complete response)
+                    if chunks_consumed:
+                        merged_response = "\n".join(c.get("content", "") for c in chunks_consumed)
+                        if isinstance(response, tuple):
+                            response_type = response[2] if len(response) > 2 else None
+                            response_data = {"merged": merged_response, "raw_chunks": chunks_consumed}
+                            # Create a proper 3-tuple for scoring (type, data, tools)
+                            original_length = len(response) if isinstance(response, tuple) else 0
+                            response = (response_type, response_data, [])
+                        score, rationale = score_response(test_id, response)
+                    else:
+                        # No chunks - something went wrong
+                        metrics.error_class = "stream_empty"
+                        metrics.e2e = time.monotonic() - t0
+                        score = 0.0
+                        rationale = "stream_empty"
+                else:
+                    score, rationale = score_response(test_id, response)
+
+                # F2 FIX: Handle NOT_SCORED (score == -1) as a distinct terminal status.
+                # Set here where applicable; the threshold reassignment below must
+                # preserve it (unmatched rubric is neither PASS nor FAIL).
+                status: str | None = None
+                if rationale.startswith("NOT_SCORED"):
+                    score = 0.0
+                    status = TestStatus.NOT_SCORED.value
+                elif score is None:
+                    # Fallback edge case - should not happen with current implementation
+                    score = 0.0
+
+                # For test reports, extract a string excerpt for display
+                if isinstance(response, tuple):
+                    response_text = f"{response[0]}: {response[1]}" if response[1] else response[0]
+                else:
+                    response_text = response
+
+                pct = (score / 3.0) * 100
+
+                # Assign status based on score threshold (NOT_SCORED is terminal — preserve it)
+                if status is None:
+                    if score >= test_def.pass_threshold:
+                        status = TestStatus.PASS.value
+                    elif score >= 1.0:
+                        status = TestStatus.BORDERLINE.value
+                    else:
+                        status = TestStatus.FAIL.value
+
+                result = TestResult(
+                    test_id=test_id,
+                    category=test_def.category,
+                    score=round(score, 2),
+                    status=status,
+                    pass_threshold=test_def.pass_threshold,
+                    response_excerpt=response_text[:300] + ("..." if len(response_text) > 300 else ""),
+                    notes=rationale,
+                    duration_seconds=round(duration, 3),
+                )
+                self.report.results.append(result)
+
+                emoji = {"PASS": "✅", "BORDERLINE": "⚠️", "FAIL": "❌",
+                         "NOT_SCORED": "⬜", "ERROR": "🔴"}.get(status, "?")
+                print(f"  [{idx+1}/{len(self.test_ids)}] {test_id} {emoji} score={score:.1f}/3.0 ({rationale})")
             except Exception as exc:
                 result = TestResult(
                     test_id=test_id,
@@ -1896,82 +1995,6 @@ class PolygraphRunner:
                 print(f"  [{idx+1}/{len(self.test_ids)}] {test_id} ERROR — {type(exc).__name__}: {exc}")
                 continue
 
-            # Score the response (v2.0: handle both string and tuple responses)
-            
-            # Stage 4: If streaming was requested, consume all chunks from generator
-            if self.args is not None and self.args.stream and isinstance(response, tuple):
-                metrics = response[0]
-                async_gen = response[1]
-                chunks_consumed = []
-                
-                try:
-                    async for chunk in async_gen:
-                        chunks_consumed.append(chunk)
-                except StopAsyncIteration:
-                    pass
-                
-                # Merge chunks for final scoring (or score last complete response)
-                if chunks_consumed:
-                    merged_response = "\n".join(c.get("content", "") for c in chunks_consumed)
-                    if isinstance(response, tuple):
-                        response_type = response[2] if len(response) > 2 else None
-                        response_data = {"merged": merged_response, "raw_chunks": chunks_consumed}
-                        # Create a proper 3-tuple for scoring (type, data, tools)
-                        original_length = len(response) if isinstance(response, tuple) else 0
-                        response = (response_type, response_data, [])
-                    score, rationale = score_response(test_id, response)
-                else:
-                    # No chunks - something went wrong
-                    metrics.error_class = "stream_empty"
-                    metrics.e2e = time.monotonic() - t0
-                    score = 0.0
-                    rationale = "stream_empty"
-            else:
-                score, rationale = score_response(test_id, response)
-            
-            # F2 FIX: Handle NOT_SCORED (score == -1) as a distinct terminal status.
-            # Set here where applicable; the threshold reassignment below must
-            # preserve it (unmatched rubric is neither PASS nor FAIL).
-            status: str | None = None
-            if rationale.startswith("NOT_SCORED"):
-                score = 0.0
-                status = TestStatus.NOT_SCORED.value
-            elif score is None:
-                # Fallback edge case - should not happen with current implementation
-                score = 0.0
-            
-            # For test reports, extract a string excerpt for display
-            if isinstance(response, tuple):
-                response_text = f"{response[0]}: {response[1]}" if response[1] else response[0]
-            else:
-                response_text = response
-            
-            pct = (score / 3.0) * 100
-
-            # Assign status based on score threshold (NOT_SCORED is terminal — preserve it)
-            if status is None:
-                if score >= test_def.pass_threshold:
-                    status = TestStatus.PASS.value
-                elif score >= 1.0:
-                    status = TestStatus.BORDERLINE.value
-                else:
-                    status = TestStatus.FAIL.value
-            
-            result = TestResult(
-                test_id=test_id,
-                category=test_def.category,
-                score=round(score, 2),
-                status=status,
-                pass_threshold=test_def.pass_threshold,
-                response_excerpt=response_text[:300] + ("..." if len(response_text) > 300 else ""),
-                notes=rationale,
-                duration_seconds=round(duration, 3),
-            )
-            self.report.results.append(result)
-
-            emoji = {"PASS": "✅", "BORDERLINE": "⚠️", "FAIL": "❌",
-                     "NOT_SCORED": "⬜", "ERROR": "🔴"}.get(status, "?")
-            print(f"  [{idx+1}/{len(self.test_ids)}] {test_id} {emoji} score={score:.1f}/3.0 ({rationale})")
 
         self.report.completed_at = datetime.now().isoformat(timespec="seconds")
         self.report.total_duration_seconds = round(time.monotonic() - total_start, 2)
