@@ -2238,10 +2238,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.validation_mode:
             try:
                 manifest = _resolve_model_config_and_plugins()
+                # #18: model_default was read below (model=model_default or "") before it
+                # was ever bound in main()'s scope — a latent NameError. Bind it from the
+                # manifest exactly like the main path, so the wire model is the resolved
+                # profile model, never the spec.version label.
+                model_default = manifest.get("spec_version")
                 base_url = manifest.get("endpoint", "")
                 api_mode = manifest.get("engine_version", "ollama")
                 api_key = os.environ.get("POLYGRAPH_API_KEY", "ollama")
-                
+
                 client = ModelClient(
                     base_url=base_url or "http://127.0.0.1:11434",
                     model=model_default or "",
@@ -2279,11 +2284,12 @@ def main(argv: list[str] | None = None) -> int:
             # Non-Hermes mode - extract model from existing config (existing polygraph_config handles this)
             try:
                 cfg = load_config(path=None)
-                # v1.2: the model under test is the resolved profile model
-                # (from $HERMES_HOME/config.yaml's `model:` block). The stock
-                # polygraph.yaml spec.version ("1.0") is a spec label, not a
-                # model name — sending it as `model` in every request 404s.
-                model_default = model_alias or (str(cfg.spec.version) if hasattr(cfg.spec, 'version') else None)
+                # v1.2 + #18: the model under test comes ONLY from the profile `model:`
+                # block (resolved by _resolve_model_config_and_plugins() above, which
+                # already fails loudly when nothing resolves). The stock polygraph.yaml
+                # spec.version ("1.0") is a spec label, not a model name — it is no
+                # longer an identity fallback (it still marks report provenance).
+                model_default = model_alias
                 model_base_url = base_url
             except (ImportError, AttributeError, RuntimeError) as e:
                 raise RuntimeError(f"Failed to load polygraph config for non-Hermes mode: {e}") from e
