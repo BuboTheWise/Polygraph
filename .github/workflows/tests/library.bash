@@ -10,7 +10,7 @@
 # The bats test body may either `run` a command (setting $status/$output) or
 # capture into $result; the helpers below tolerate both.
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export BIN="${BIN:-$REPO_ROOT}"
 export LIB="${LIB:-$REPO_ROOT/bin/pithos-lib.py}"
 

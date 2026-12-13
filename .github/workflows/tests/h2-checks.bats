@@ -2,10 +2,13 @@
 # H2 Check Tests for Pithos JSON output (pithos check --json)
 # Tests CHK-2: Valid JSON, and the counts add up.
 #
-# Uses $BIN (CI env var pointing to repo root). Falls back to ".".
+# Convention (matches b2/e5 and ci.yml): BIN is the repo root; library.bash
+# computes it from this file's location for local runs.
 # Writes output to a temp file to avoid $output expansion issues.
 
-PITHOS="${BIN:-.}/bin/pithos"
+load library
+
+PITHOS="$BIN/bin/pithos"
 TMPJSON="${BATS_TEST_TMPDIR:-/tmp}/h2_output.json"
 
 @test "H01 - pithos check --json produces valid JSON" {

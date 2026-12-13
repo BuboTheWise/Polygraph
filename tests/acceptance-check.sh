@@ -64,6 +64,7 @@ if [ -x "$SCRIPT_DIR/bin/pithos" ]; then
     exit_code=$?
     
     echo "[INFO] Dry-run exits with: $exit_code (expected behavior)"
+    echo "[INFO] Dry-run output (first 200 chars): ${result:0:200}"
 else
     echo "[CHECK] pithos CLI for dry-run test"
 fi
@@ -147,7 +148,7 @@ if [ -f "$upstream" ] && [ -f "$pithos" ]; then
     pithos_services=$(grep -c "^[[:space:]]*-.*service:" "$pithos" 2>/dev/null || echo "0")
     
     echo "Upstream services: ~$upstream_services (includes 'updater')"
-    echo "Pithos compose changes PITHOS: comments added, updater removed"
+    echo "Pithos services: ~$pithos_services (PITHOS: comments added, updater removed)"
     echo ""
     echo "SUMMARY: Upstream fixture shows extra service 'updater' was removed by PITHOS"
     

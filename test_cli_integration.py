@@ -31,9 +31,15 @@ DEFAULT_TIMEOUT = 600  # critical battery ≈ 11 live tests (~120s alone; longer
 
 
 def _run_cli(extra_args, timeout=DEFAULT_TIMEOUT):
-    """Run the clean runner with extra args; return CompletedProcess."""
+    """Run the clean runner with extra args; return CompletedProcess.
+
+    stdin is closed (DEVNULL) so the child can never block on a stdin read
+    (e.g. inherited pipe with no writer, or an interactive prompt), and the
+    run is bounded by ``timeout`` so a stuck battery fails instead of hanging.
+    """
     return subprocess.run(
         [sys.executable, RUNNER, *extra_args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
