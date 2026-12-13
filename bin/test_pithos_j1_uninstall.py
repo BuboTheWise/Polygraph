@@ -22,8 +22,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-
+# Bootstrap sys.path to resolve sibling module in bin/
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import pithos_j1_uninstall
 from pithos_j1_uninstall import (
     EXIT_SUCCESS,
