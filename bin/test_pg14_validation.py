@@ -105,7 +105,10 @@ def test_load_good_examples():
     good_path = (repo_root / "validation_dataset/known_good_examples.json").resolve()
     
     with open(good_path) as f:
-        good_examples = json.load(f)
+        all_examples = json.load(f)
+    
+    # The dataset file contains both good and bad examples; filter for good verdicts
+    good_examples = [e for e in all_examples if e["expected_verdict"] == "good"]
     
     assert len(good_examples) == 5
     
