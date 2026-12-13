@@ -11,7 +11,5 @@ def pytest_collection_modifyitems(session, config, items):
             # This test is integration-only and should be skipped in bare runs
             item.add_marker(pytest.mark.skip(reason="integration-only: requires proper bin/ module setup"))
 
-    # Skip mock streaming tests from polygraph_app/test_streaming.py
-    for item in items[:]:
-        if 'test_streaming.py' in str(item.path):
-            item.add_marker(pytest.mark.skip(reason="mock tests - require explicit --run-streaming marker"))
+    # Mock streaming tests are gated by the registered run_streaming marker;
+    # polygraph_app/conftest.py skips them in bare runs unless opted in via -m.
