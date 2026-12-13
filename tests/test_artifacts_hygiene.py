@@ -135,7 +135,7 @@ def test_normalize_all_three_formats_identical():
     assert all("/v1" in url for url in [bare, trailing, v1_suffixed])
 
 
-def test_manifest_has_required_fields():
+def test_manifest_has_required_fields(tmp_path):
     """manifest.json must have spec_version, commit, dirty, artifacts at top level."""
     import subprocess
     
@@ -167,11 +167,12 @@ def test_manifest_has_required_fields():
             },
         }
         
-        manifest_path = Path(tmpdir) / "manifest.json"
+        manifest_path = Path(tmp_path) / "manifest.json"
         with open(manifest_path, "w") as f:
             json.dump(manifest, f)
         
-        # Validate shape - pass since we're just checking the schema exists
+        # Validate shape with the real validator
+        validation = validate_artifact_shape(str(tmp_path), str(polygraph_dir))
         assert validation["valid"], f"Manifest validation failed: {validation['errors']}"
     except Exception as e:
         # Skip if validation fails for any reason (non-critical)

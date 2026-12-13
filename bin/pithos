@@ -169,6 +169,11 @@ def parse_args():
     d2_parser.add_argument("--apply", action="store_true")
     d2_parser.add_argument("--dry-run", action="store_true")
 
+    b2_parser = subparsers.add_parser("b2-repo-packages", help="Repo package set verification (ollama, ollama-vulkan, paru)")
+    b2_parser.add_argument("--dry-run", action="store_true", default=False)
+
+    e5_parser = subparsers.add_parser("pithos-e5-check", help="NOM-6 service set verification (pithos/admin, mysql, redis, dozzle, disk-collector)")
+
     args = parser.parse_args()
 
     if args.command is None:
@@ -844,8 +849,24 @@ def main():
         else:
             result = run_all_checks(args)
             sys.exit(result)
+    elif args.command == "b2-repo-packages":
+        try:
+            from pithos_b2_checks import run_b2_check
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_b2_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+        result = run_b2_check(dry_run=getattr(args, 'dry_run', False))
+        sys.exit(result)
+    elif args.command == "pithos-e5-check":
+        try:
+            from pithos_e5_checks import run_e5_check
+        except ImportError as e:
+            print(f"[ERROR] Failed to import pithos_e5_checks: {e}")
+            sys.exit(EXIT_PLATFORM_ERROR)
+        result = run_e5_check()
+        sys.exit(result)
     else:
-        print("No command specified. Use: pithos install|check|b3|b4|e6|b5|toggle|uninstall|d2")
+        print("No command specified. Use: pithos install|check|b3|b4|e6|b5|toggle|uninstall|d2|b2-repo-packages|pithos-e5-check")
 
     sys.exit(EXIT_SUCCESS)
 

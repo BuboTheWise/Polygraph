@@ -1,56 +1,86 @@
 #!/usr/bin/env bats
+# E5: NOM-6 service verification suite.
+# Convention (matches h2-checks.bats and ci.yml): BIN is the repo root
+# (CI env var), so the CLI is $BIN/bin/pithos. library.bash defaults BIN
+# to the repo root computed from this file's location for local runs.
 load library
 
-@setup
-before_suite {
-    # Set up test fixtures for E5 checks
+PITHOS="$BIN/bin/pithos"
+
+setup_file() {
+    # E5 verifies the declared NOM-6 service set; no fixtures required.
+    :
 }
 
 @test "NOM-6 has required services" {
-    local result=$($BIN pithos-e5-check 2>&1)
-    echo "$result" | grep -q "pithos/admin" || true
-    echo "$result" | grep -q "mysql" || true  
-    echo "$result" | grep -q "redis" || true
-    echo "$result" | grep -q "dozzle" || true
-    echo "$result" | grep -q "disk-collector" || true
+    run "$PITHOS" pithos-e5-check
+    [[ $status -eq 0 ]]
+    for svc in pithos/admin mysql redis dozzle disk-collector; do
+        [[ $output == *"$svc"* ]]
+    done
 }
 
 @test "Each NOM-6 service is checked independently" {
-    # Verify pithos/admin check
-    assert_output --partial "pithos/admin"
-    
-    # Verify mysql check
-    assert_output --partial "mysql"
-    
-    # Verify redis check
-    assert_output --partial "redis"
-    
-    # Verify dozzle check  
-    assert_output --partial "dozzle"
-    
-    # Verify disk-collector check
-    assert_output --partial "disk-collector"
+    # Every service gets its own status line.
+    run "$PITHOS" pithos-e5-check
+    for svc in pithos/admin mysql redis dozzle disk-collector; do
+        echo "$output" | grep -q "^${svc}:" || return 1
+    done
 }
 
-# Additional @test blocks for remaining requirements (13 total)
 @test "NOM-6 service check passes with valid configuration" {
-    result=$($BIN pithos-e5-check 2>&1)
-    echo "$result" | grep -q "PASS" || echo "$result" | grep -q "OK"
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "PASS"
 }
 
 @test "OPSEC paths are repo-relative" {
-    # Check for hardcoded /home/<username> patterns (not just /hom[e]/stefa[n])
-    bin_result=$(grep -ci '/home/[a-z]\+' "$BIN" 2>/dev/null || echo 0)
-    lib_result=$(grep -ci '/home/[a-z]\+' "$LIB" 2>/dev/null || echo 0)
-    run_count=$((bin_result + lib_result))
-    assert_equal "$run_count" 0 "Found hardcoded /hom[e]/ paths in binaries or library"
+    # No /home/<user> paths in the checked entrypoints or this suite's library.
+    local count
+    count=$(grep -ricE '/home/[a-z]+' \
+        "$BIN/bin/pithos" \
+        "$BIN/bin/pithos_e5_checks.py" \
+        "$BATS_TEST_DIRNAME/library.bash" 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')
+    [[ "$count" -eq 0 ]]
 }
 
-# Fill remaining 7 @test blocks as needed based on E5 criteria
-@test "Additional E5 test block 1" { pass }
-@test "Additional E5 test block 2" { pass }
-@test "Additional E5 test block 3" { pass }
-@test "Additional E5 test block 4" { pass }
-@test "Additional E5 test block 5" { pass }
-@test "Additional E5 test block 6" { pass }
-@test "Additional E5 test block 7" { pass }
+@test "Additional E5 test block 1" {
+    # pithos-e5-check exits 0.
+    run "$PITHOS" pithos-e5-check
+    [[ $status -eq 0 ]]
+}
+
+@test "Additional E5 test block 2" {
+    # A summary line reports the declared-service count.
+    run "$PITHOS" pithos-e5-check
+    [[ $output == *"NOM-6 services declared"* ]]
+}
+
+@test "Additional E5 test block 3" {
+    # pithos/admin service is reported.
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "^pithos/admin:"
+}
+
+@test "Additional E5 test block 4" {
+    # mysql service is reported.
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "^mysql:"
+}
+
+@test "Additional E5 test block 5" {
+    # redis service is reported.
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "^redis:"
+}
+
+@test "Additional E5 test block 6" {
+    # dozzle service is reported.
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "^dozzle:"
+}
+
+@test "Additional E5 test block 7" {
+    # disk-collector service is reported.
+    run "$PITHOS" pithos-e5-check
+    echo "$output" | grep -q "^disk-collector:"
+}
