@@ -20,12 +20,15 @@ Requires a reachable model endpoint (active profile config). Each battery run
 is bounded by DEFAULT_TIMEOUT (600s), matching the runner's own per-test
 timeout budget in tests/integration/test_verify.py.
 
-Hermetic budget: the child runs with POLYGRAPH_MAX_TOKENS=512, which the
+Hermetic budget: the child runs with POLYGRAPH_MAX_TOKENS=128, which the
 runner's ModelClient.chat applies as a hard per-request token ceiling (see the
 runner's payload construction). The battery's wall time is therefore bounded by
-512 tokens per test instead of scaling with the ambient profile's num_predict
+128 tokens per test instead of scaling with the ambient profile's num_predict
 (a profile may pin 32768 or the ollama default — the request budget wins at
-the endpoint), so a bare run is green on any box with a reachable endpoint.
+the endpoint). 128 is sized against measured runs on the team host (Arc B390,
+35B MoE, 65536 context): a 512-token budget ran 178s warm under a num_predict=32768
+ambient but blew the 600s bound under cold/contended GPU, and 128 quarters the
+generation cost so the worst case stays ~3-4x under the 600s bound.
 """
 import json
 import os
@@ -50,7 +53,7 @@ def _run_cli(extra_args, timeout=DEFAULT_TIMEOUT):
     with the ambient profile's num_predict, so the 600s bound holds warm or
     cold, on any box with a reachable endpoint.
     """
-    env = {**os.environ, "POLYGRAPH_MAX_TOKENS": "512"}
+    env = {**os.environ, "POLYGRAPH_MAX_TOKENS": "128"}
     return subprocess.run(
         [sys.executable, RUNNER, *extra_args],
         stdin=subprocess.DEVNULL,
