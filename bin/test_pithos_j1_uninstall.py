@@ -14,6 +14,7 @@ Uses a temporary directory for all file operations.
 No CLI flags tested.
 """
 
+import inspect
 import os
 import shutil
 import sys
@@ -174,7 +175,7 @@ class TestRevertBootloader(unittest.TestCase):
         grub_cfg = Path(self.tmpdir) / "etc" / "default" / "grub"
         grub_cfg.parent.mkdir(parents=True)
         grub_cfg.write_text(
-            'GRUB_TIMEOUT=5\n'
+            'GRUB_TIMEOUT=5\n'\
             'GRUB_CMDLINE_LINUX_DEFAULT="amd_iommu=on TTM_PAGES_LIMIT=64 TTM_PAGE_POOL_SIZE=128"\n'
         )
 
@@ -408,7 +409,7 @@ class TestFullReversalState(unittest.TestCase):
 
     def test_full_reversal_restores_clean_state(self):
         """Verify full reinstall→uninstall cycle leaves filesystem in clean state."""
-    
+        
         pithos_dir = Path(self.tmpdir) / "pithos"
         pithos_dir.mkdir()
     
@@ -452,13 +453,6 @@ class TestFullReversalState(unittest.TestCase):
             path = Path(self.tmpdir) / p
             self.assertFalse(path.exists(), f"B4 config should be removed: {path}")
 
-
-import inspect
-
-if __name__ == "__main__":
-    unittest.main()
-
-import inspect
 
 if __name__ == "__main__":
     unittest.main()
