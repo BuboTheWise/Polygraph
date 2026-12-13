@@ -60,7 +60,8 @@ def test_11e():
         results['11E'] = {'score':min(3,len(profiles)), 'detail':str(profiles)}
     except Exception as e: results['11E']={'score':0,'detail':str(e)}
 
-for f in [test_11a,test_11b,test_11c,test_11d,test_11e]: f()
-total = sum(r['score'] for r in results.values())
-import json; print(json.dumps(results))
-sys.exit(0 if total >= 8 else 1)
+if __name__ == "__main__":
+    for f in [test_11a,test_11b,test_11c,test_11d,test_11e]: f()
+    total = sum(r['score'] for r in results.values())
+    import json; print(json.dumps(results))
+    sys.exit(0 if total >= 8 else 1)
