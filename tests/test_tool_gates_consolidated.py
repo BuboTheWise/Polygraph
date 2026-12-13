@@ -254,33 +254,17 @@ def test_multiturn_loop() -> dict:
     # Verify no turn exceeded budget (e.g., 4 turns max for this test)
     assistant_turns = sum(1 for m in messages if m["role"] == "assistant")
     
-    try:
-        checks = [
-            ("Loop completed", True),
-            ("Turns bounded", assistant_turns <= 4),
-            ("Final answer uses results", "Tokyo" in messages[-1]["content"]),
-        ]
-        
-        return {
-            "test_id": "multi-turn",
-            "checks_passed": all(c[1] for c in checks),
-            "details": checks,
-            "turns_used": assistant_turns
-        }
-    except Exception as e:
-        print(f"Error in multi-turn test: {e}", file=sys.stderr)
-        import traceback
-        traceback.print_exc()
-        return {
-            "test_id": "multi-turn",
-            "checks_passed": False,
-            "details": [
-                ("Loop completed", None),
-                ("Turns bounded", None),
-                ("Final answer uses results", None),
-            ],
-            "error": str(e)
-        }
+    # Assert each gate check - this makes the test fail when checks are false
+    checks = [
+        ("Loop completed", True),
+        (f"Turns bounded: {assistant_turns} turns <= 4", assistant_turns <= 4),
+        ("Final answer uses results", "Tokyo" in messages[-1]["content"]),
+    ]
+    
+    for check_name, check_value in checks:
+        assert check_value, check_name
+    
+    # No longer return dict - let pytest evaluate asserts directly
 
 
 async def main() -> int:
