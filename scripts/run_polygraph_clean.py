@@ -1126,13 +1126,26 @@ class ModelClient:
             # (e.g., Ollama may use different auth or no auth)
             pass
 
+        # Generation budget ceiling: POLYGRAPH_MAX_TOKENS (test-harness knob —
+        # see test_cli_integration.py). Pins a small per-request token budget so
+        # the live battery stays hermetic regardless of the ambient profile's
+        # num_predict (the request budget wins at the endpoint). Not an identity
+        # override: P1 v1.2 forbids env overrides of model/provider/base-url/
+        # api-key, not of the token budget.
+        hard_cap = 4096
+        env_budget = os.environ.get("POLYGRAPH_MAX_TOKENS")
+        if env_budget:
+            try:
+                hard_cap = max(1, int(env_budget))
+            except ValueError:
+                pass
         payload = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": min(max_tokens, 4096),  # Cap at 4096 per spec
+            "max_tokens": min(max_tokens, 4096, hard_cap),  # Cap at 4096 per spec
         }
 
         last_error = "unknown error"
