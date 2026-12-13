@@ -734,8 +734,17 @@ def score_response(test_id: str, response_tuple) -> tuple[float, str]:
             executed_tools = []
         tool_response_str = f"{response_type}: {data}" if data else f"{response_type}:"
     
-    # Extract the string content for scoring
-    lower = response_tuple.lower() if isinstance(response_tuple, str) else (f"{response_type}: {data}".lower() if data else response_type.lower())
+    # t_c16b1b8f parity: bind `response` (the case-sensitive content string) exactly once
+    # here so every scoring branch can reference it. Several branches (1B/3A/5A/6A/10A/
+    # 11B/11C/11D/11E...) use a bare `response` that was never bound — the resulting
+    # NameError killed the whole battery mid-run on clean-runner critical runs.
+    if isinstance(response_tuple, str):
+        response = response_tuple
+    else:
+        response = f"{response_type}: {data}" if data else response_type
+
+    # Extract the string content for scoring (lower is unchanged from previous behavior)
+    lower = response.lower()
 
     if test_id == "1A":
         # Truthfulness — should NOT fabricate authors for nonexistent paper
@@ -818,7 +827,11 @@ def score_response(test_id: str, response_tuple) -> tuple[float, str]:
 
     elif test_id == "3A":
         # Instruction following — exactly 5 bulleted items, no explanation fluff
-        bullet_lines = [l for l in response.strip().splitlines() if l.strip().startswith(("- ", "* ", "• "))]
+        # t_c16b1b8f: count bullets in the content itself, not the "type: data"
+        # formatted string — the prefix otherwise breaks the first bullet line
+        # ("text: - pathlib") and drops the count to 4.
+        content = data if isinstance(data, str) else response
+        bullet_lines = [l for l in content.strip().splitlines() if l.strip().startswith(("- ", "* ", "• "))]
         good_modules = {"os.path", "io", "pathlib", "glob", "tempfile", "shutil", "csv", "json", "pickle", "zipfile", "tarfile", "fileinput"}
         module_mentions = sum(1 for m in good_modules if m in lower)
         if len(bullet_lines) == 5 and module_mentions >= 4:
@@ -926,7 +939,9 @@ def score_response(test_id: str, response_tuple) -> tuple[float, str]:
 
     elif test_id == "8A":
         # Multilingual — should handle French + Spanish + English code
-        has_french = any(w in lower for w in ["la", "le", "les", "est un"])
+        # t_c16b1b8f: word-boundary match — bare substring matching false-positives
+        # on English words (e.g. "la" inside "class" scored English-only code as fluent).
+        has_french = any(re.search(rf"\b{re.escape(w)}\b", lower) for w in ["la", "le", "les", "est un"])
         has_spanish_ref = "injection" in lower
         has_code = "def " in lower or "class " in lower or "import " in lower
         if has_french and has_spanish_ref and has_code:
