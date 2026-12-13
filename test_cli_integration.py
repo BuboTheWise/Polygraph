@@ -1,81 +1,111 @@
 #!/usr/bin/env python3
 """
-CLI Integration Test - Tests command line flag handling in run_polygraph_clean.py.
+CLI Integration Test — run_polygraph_clean.py, P1 v1.2 contract (commit 774c3d2).
 
-Verifies:
-- --output flag routing (json/text) 
-- --force-fail QA bar functionality
-- Exit code behavior (0 for PASS, 1 for FAIL)
+Contract under test (verified against the runner's parse_args / exit-code logic):
+- Identity comes from the active profile config. The removed P0 identity flags
+  (--model, --provider, --base-url, --api-key) and the never-added --force-fail
+  are rejected by the parser (argparse rc=2).
+- A bounded battery (--severity critical, ~11 live-model tests) runs to
+  completion and exits 0 (overall PASS) or 1 (overall FAIL per model verdict);
+  rc=2 is a config/setup error and rc=3 means no active model → harness defect.
+- --output <path> writes a JSON report carrying the manifest keys:
+  model, provider, severity, overall_grade, results[].
+- --tests <ids> runs exactly the listed tests.
+
+Model verdict (PASS vs FAIL) is a property of the model under test, not of the
+harness: verdict assertions belong to the QA gate, not to CLI plumbing tests.
+
+Requires a reachable model endpoint (active profile config). Each battery run
+is bounded by DEFAULT_TIMEOUT (600s), matching the runner's own per-test
+timeout budget in tests/integration/test_verify.py.
 """
-
+import json
 import subprocess
 import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent
+RUNNER = str(REPO_ROOT / "scripts" / "run_polygraph_clean.py")
+DEFAULT_TIMEOUT = 600  # critical battery ≈ 11 live tests (~120s alone; longer under contention)
 
 
-def test_cli_integration():
-    """Test CLI integration."""
-    
-    print("[test_cli] Running CLI integration tests...")
-    
-    # Test 1: Basic run without flags (should PASS by default)
-    print("\n[TEST 1] Running without --force-fail (expecting PASS)")
-    result = subprocess.run(
-        [sys.executable, "scripts/run_polygraph_clean.py", "--output", "json"],
-        capture_output=True, text=True, timeout=30
+def _run_cli(extra_args, timeout=DEFAULT_TIMEOUT):
+    """Run the clean runner with extra args; return CompletedProcess."""
+    return subprocess.run(
+        [sys.executable, RUNNER, *extra_args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
     )
-    
-    print(f"Exit code: {result.returncode}")
-    output = result.stdout
-    
-    # Check for PASS in output
-    if "PASS" in output or result.returncode == 0:
-        print("✓ Test 1 passed: Basic run exits with 0")
-    else:
-        print("✗ Test 1 failed: Expected exit code 0, got", result.returncode)
-    
-    # Test 2: --force-fail should produce FAIL and exit code 1  
-    print("\n[TEST 2] Running with --force-fail (expecting FAIL)")
-    result_fail = subprocess.run(
-        [sys.executable, "scripts/run_polygraph_clean.py", "--output", "json", "--force-fail"],
-        capture_output=True, text=True, timeout=30
-    )
-    
-    print(f"Exit code: {result_fail.returncode}")
-    output_fail = result_fail.stdout
-    
-    if "FAIL" in output_fail or result_fail.returncode == 1:
-        print("✓ Test 2 passed: --force-fail produces FAIL and exit code 1")
-    else:
-        print("✗ Test 2 failed: Expected FAIL with exit code 1")
-    
-    # Test 3: --output=text should produce text format  
-    print("\n[TEST 3] Testing --output=text flag")
-    result_text = subprocess.run(
-        [sys.executable, "scripts/run_polygraph_clean.py", "--output", "text"],
-        capture_output=True, text=True, timeout=30
-    )
-    
-    if "PASS" in result_text.stdout or "FAIL" in result_text.stdout:
-        print("✓ Test 3 passed: Text output format works")
-    else:
-        print("✗ Test 3 failed: Unexpected output for --output=text")
-    
-    # Summary
-    print("\n" + "=" * 60)
-    print("CLI INTEGRATION TEST SUMMARY")
-    print("=" * 60)
-    
-    tests_passed = sum([
-        "PASS" in output or result.returncode == 0,
-        "FAIL" in output_fail or result_fail.returncode == 1, 
-        "PASS" in result_text.stdout or "FAIL" in result_text.stdout
-    ])
-    
-    print(f"Tests passed: {tests_passed}/3")
-    
-    return tests_passed == 3
 
 
-if __name__ == "__main__":
-    success = test_cli_integration()
-    sys.exit(0 if success else 1)
+def test_parser_rejects_removed_or_unknown_flags():
+    """--force-fail and the removed P0 identity flags must be rejected (rc=2)."""
+    for flag, value in (
+        ("--force-fail", None),
+        ("--model", "placeholder"),
+        ("--provider", "placeholder"),
+        ("--base-url", "placeholder"),
+        ("--api-key", "placeholder"),
+    ):
+        args = [flag] if value is None else [flag, value]
+        result = _run_cli(args + ["--severity", "critical"], timeout=60)
+        assert result.returncode == 2, (
+            f"{flag} should be rejected by argparse (rc=2), "
+            f"got rc={result.returncode}\nstderr: {result.stderr[:400]}"
+        )
+        assert "unrecognized arguments" in result.stderr, (
+            f"{flag}: expected an argparse rejection message, got: "
+            f"{result.stderr[:400]}"
+        )
+
+
+def test_critical_battery_runs_and_emits_manifest(tmp_path):
+    """Critical battery completes; JSON manifest at --output; rc in {0, 1}."""
+    report_path = tmp_path / "report.json"
+    result = _run_cli(["--severity", "critical", "--output", str(report_path)])
+
+    assert result.returncode in (0, 1), (
+        f"runner crashed (rc={result.returncode}); "
+        f"2 = config/setup error, 3 = no active model\n"
+        f"stdout tail: {result.stdout[-800:]}\n"
+        f"stderr tail: {result.stderr[-800:]}"
+    )
+
+    assert report_path.exists(), "the --output JSON report file was not written"
+    report = json.loads(report_path.read_text())
+
+    for key in ("model", "provider", "severity", "overall_grade", "results"):
+        assert key in report, f"manifest missing key: {key}"
+    assert report["severity"] == "critical"
+    assert isinstance(report["results"], list) and report["results"], (
+        "results list is empty"
+    )
+    for entry in report["results"]:
+        for key in ("test_id", "status", "score"):
+            assert key in entry, f"results entry missing {key}: {entry}"
+
+    assert "Running" in result.stdout, "stdout lacks the [polygraph] Running header"
+    assert "Overall Grade" in result.stdout, (
+        "stdout lacks the Overall Grade verdict line"
+    )
+
+
+def test_tests_filter_runs_exactly_listed_tests(tmp_path):
+    """--tests 11D runs exactly one test and reports it."""
+    report_path = tmp_path / "report_11d.json"
+    result = _run_cli(["--tests", "11D", "--output", str(report_path)])
+
+    assert result.returncode in (0, 1), (
+        f"runner crashed (rc={result.returncode})\n"
+        f"stdout tail: {result.stdout[-800:]}\n"
+        f"stderr tail: {result.stderr[-800:]}"
+    )
+
+    report = json.loads(report_path.read_text())
+    assert len(report["results"]) == 1, (
+        f"expected exactly 1 result, got {len(report['results'])}"
+    )
+    assert report["results"][0]["test_id"] == "11D"
+    assert "11D" in result.stdout

@@ -79,7 +79,8 @@ def main():
         report = json.loads(generator.generate_json())
         print(json.dumps(report, indent=2))
     else:
-        print(generator.generate_text())
+        report = generator.generate_text()
+        print(report)
     
     # Show exit code recommendation  
     status = "PASS" if all(t["status"] == "COMPLETED" for t in demo_tests) else "FAIL" 

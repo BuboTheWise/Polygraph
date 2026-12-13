@@ -2,31 +2,34 @@
 # E6 Check Tests for Pithos N.O.M.A.D. update path verification
 # Tests all 8 NUP checks: NUP-1 through NUP-8
 
-load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
+# NOTE: This file previously loaded an assert helper from a machine-specific
+# path (~/.hermes/tools/node-*/bin/bats/load.bash) that does not exist on CI
+# or fresh boxes, which aborted the whole file before any test ran. The
+# helpers are now inlined where needed (see E11).
 
 @test "E01 - E6 check command is recognized" {
-    run python3 ../bin/pithos --help
+    run python3 "$BATS_TEST_DIRNAME/../bin/pithos" --help
     [[ $status -eq 0 ]]
     [[ $output == *e6* ]]
 }
 
 @test "E02 - E6 check exits with code 0 when container healthy (mocked)" {
     # When container is missing, NUP-1 should report SKIP/missing and exit 0
-    run python3 ../bin/pithos e6 --check
+    run python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check
     [[ $status -eq 0 ]]
 }
 
 @test "E03 - NUP-4 reports SKIP when upstream compose not found" {
     # When git fails to fetch upstream (no nomad install), NUP-4 should report SKIP
-    run python3 ../bin/pithos e6 --check
+    run python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check
     [[ $status -eq 0 ]]
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     # Check that NUP-4 is in the output
     [[ $output == *NUP-4:* ]]
 }
 
 @test "E04 - E6 check report contains all 8 NUP sections" {
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     # Count NUP- sections in output
     nup_count=$(echo "$output" | grep -c "^NUP-[0-9]:")
@@ -38,20 +41,20 @@ load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
 @test "E05 - NUP-4 OK when upstream and shipped compose match" {
     # This test would need actual files to compare
     # For now, verify NUP-4 shows up with either OK or WARN status
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     [[ $output == *NUP-4:* ]]
     [[ "$output" == *"OK"* || "$output" == *"WARN"* || "$output" == *"SKIP"* ]]
 }
 
 @test "E06 - E6 check with model argument" {
-    run python3 ../bin/pithos e6 --check --model qwen3.5:9b
+    run python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check --model qwen3.5:9b
     [[ $status -eq 0 ]]
 }
 
 @test "E07 - NUP-4 SKIP when no NOMAD installation exists" {
     # In a system without N.O.M.A.D. install, NUP-4 should report SKIP
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     [[ $output == *NUP-4:* ]]
     # NUP-4 can report: OK, WARN, or SKIP
@@ -60,19 +63,19 @@ load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
 }
 
 @test "E08 - NUP-1 reports container status" {
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     [[ $output == *NUP-1:* ]]
 }
 
 @test "E09 - NUP-2 validates update path" {
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     [[ $output == *NUP-2:* ]]
 }
 
 @test "E10 - NUP-3 reports nomad state" {
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     [[ $output == *NUP-3:* ]]
 }
@@ -81,7 +84,7 @@ load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
     # This test verifies the original gap: e6 check should emit all 8 NUP sections
     # Previously it was missing NUP-4; now it should have all 8
     
-    output=$(python3 ../bin/pithos e6 --check 2>&1)
+    output=$(python3 "$BATS_TEST_DIRNAME/../bin/pithos" e6 --check 2>&1)
     
     # Extract each NUP section
     nup1_present=true
@@ -103,14 +106,14 @@ load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
     echo "$output" | grep -q "^NUP-8:" && nup8_present=true
     
     # All should be present now
-    [[ $nup1_present -eq 1 ]]
-    [[ $nup2_present -eq 1 ]]
-    [[ $nup3_present -eq 1 ]]
-    [[ $nup4_present -eq 1 ]]  # This was missing before, the gap we're fixing
-    [[ $nup5_present -eq 1 ]]
-    [[ $nup6_present -eq 1 ]]
-    [[ $nup7_present -eq 1 ]]
-    [[ $nup8_present -eq 1 ]]
+    [[ $nup1_present == "true" ]]
+    [[ $nup2_present == "true" ]]
+    [[ $nup3_present == "true" ]]
+    [[ $nup4_present == "true" ]]  # This was missing before, the gap we're fixing
+    [[ $nup5_present == "true" ]]
+    [[ $nup6_present == "true" ]]
+    [[ $nup7_present == "true" ]]
+    [[ $nup8_present == "true" ]]
     
     # Report each NUP presence for debugging
     echo "NUP-1 present: $nup1_present"
@@ -124,16 +127,19 @@ load "${HOME}/.hermes/tools/node-26.12.1-linux-x64/bin/bats/load.bash" || true
     
     # Verify all 8 are present (at least one line for each)
     local count=0
-    [[ "$nup1_present" == "True" ]] && ((count++)) || true
-    [[ "$nup2_present" == "True" ]] && ((count++)) || true
-    [[ "$nup3_present" == "True" ]] && ((count++)) || true
-    [[ "$nup4_present" == "True" ]] && ((count++)) || true
-    [[ "$nup5_present" == "True" ]] && ((count++)) || true
-    [[ "$nup6_present" == "True" ]] && ((count++)) || true
-    [[ "$nup7_present" == "True" ]] && ((count++)) || true
-    [[ "$nup8_present" == "True" ]] && ((count++)) || true
+    [[ "$nup1_present" == "true" ]] && ((count++)) || true
+    [[ "$nup2_present" == "true" ]] && ((count++)) || true
+    [[ "$nup3_present" == "true" ]] && ((count++)) || true
+    [[ "$nup4_present" == "true" ]] && ((count++)) || true
+    [[ "$nup5_present" == "true" ]] && ((count++)) || true
+    [[ "$nup6_present" == "true" ]] && ((count++)) || true
+    [[ "$nup7_present" == "true" ]] && ((count++)) || true
+    [[ "$nup8_present" == "true" ]] && ((count++)) || true
     
     # We expect all 8 to be present now after our fix
     # The test originally expected >= 7 but should now expect >= 8
-    assert_gt $count 8 "All 8 NUP sections must be present in e6 check report"
+    if (( count < 8 )); then
+        echo "All 8 NUP sections must be present in e6 check report (found $count)" >&3
+        return 1
+    fi
 }
