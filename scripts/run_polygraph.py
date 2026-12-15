@@ -37,6 +37,7 @@ import os
 import re
 import sys
 import traceback
+import types
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -866,6 +867,81 @@ def extract_chunk_text(chunk: dict) -> str:
     if flat:
         parts.append(flat)
     return "".join(parts)
+
+
+def build_report_excerpt(response) -> str:
+    """t_5eae6146: Report-boundary sanitizer for ``TestResult.response_excerpt``.
+
+    Root cause of the "StreamMetrics excerpt leakage" (21/21 tests in every
+    recorded report — e.g. the 2026-12-12 qwen3.6 and qwen4 baselines):
+    ``ModelClient.chat()`` returns ``(StreamMetrics, payload)`` — 2- or
+    3-element depending on response kind — and the old builder at the
+    serialization site did ``f"{response[0]}: {response[1]}"``, so the full
+    dataclass repr (``StreamMetrics(t_send=..., ttft_content=None, ...)``)
+    landed in ``response_excerpt``.
+
+    Note: ``ttft_content=None`` in those reports is *visible* only because of
+    this leak. It is the dataclass default on the non-streaming (one-shot)
+    path, where token-level timing is simply not captured — a legitimate
+    "not captured" value, not a data bug. No change to ``StreamMetrics``
+    itself is needed.
+
+    This helper extracts only the human-readable assistant payload:
+      - plain ``str``                               -> as-is
+      - ``(metrics, ("text", content, None))``      -> ``content``
+      - ``(metrics, tool_calls_dict, tools)``       -> ``"tool_calls: <json>"``
+      - ``(metrics, {"name","arguments"}, _)``      -> ``"function_call: name(args)"``
+      - ``(type, {"merged","raw_chunks"}, tools)``  -> the merged stream text
+      - ``(metrics, async_gen)``                    -> ``"<stream>"``
+
+    Invariant: a ``StreamMetrics`` instance is never stringified and raw SSE
+    chunk dicts never reach the report. Scoring (``score_response``) is
+    deliberately untouched — its input stays byte-identical, so scores cannot
+    drift (t_5eae6146 acceptance #3).
+
+    (Keep in sync with run_polygraph_clean.py — the two runners do not
+    cross-import.)
+    """
+    if response is None:
+        return ""
+    if isinstance(response, str):
+        return response
+    if isinstance(response, (tuple, list)) and len(response) in (2, 3):
+        return _excerpt_payload(response[1])
+    return str(response)
+
+
+def _excerpt_payload(payload) -> str:
+    """t_5eae6146: Human-readable excerpt of a ``chat()`` payload (2nd element).
+
+    Shape table in ``build_report_excerpt`` docstring.
+    """
+    if payload is None:
+        return ""
+    if isinstance(payload, str):
+        return payload
+    # chat() text shape: ("text", content, None) or legacy (type, content)
+    if isinstance(payload, (tuple, list)):
+        inner = payload[1] if len(payload) > 1 else ""
+        return "" if inner is None else str(inner)
+    if isinstance(payload, dict):
+        if "merged" in payload:
+            merged = payload.get("merged")
+            return "" if merged is None else str(merged)
+        if "tool_calls" in payload:
+            try:
+                return "tool_calls: " + json.dumps(payload, default=str)
+            except (TypeError, ValueError):
+                return "tool_calls: " + repr(payload)
+        if "name" in payload and "arguments" in payload:
+            return f"function_call: {payload.get('name')}({payload.get('arguments')})"
+        try:
+            return json.dumps(payload, default=str)
+        except (TypeError, ValueError):
+            return repr(payload)
+    if isinstance(payload, types.AsyncGeneratorType):
+        return "<stream>"
+    return str(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -2004,11 +2080,12 @@ class PolygraphRunner:
                     # Fallback edge case - should not happen with current implementation
                     score = 0.0
 
-                # For test reports, extract a string excerpt for display
-                if isinstance(response, tuple):
-                    response_text = f"{response[0]}: {response[1]}" if response[1] else response[0]
-                else:
-                    response_text = response
+                # For test reports, extract a string excerpt for display.
+                # t_5eae6146: serialize via build_report_excerpt() — the old
+                # `f"{response[0]}: {response[1]}"` interpolated the full
+                # StreamMetrics repr into response_excerpt (21/21 tests in
+                # every recorded report). score_response() input is untouched.
+                response_text = build_report_excerpt(response)
 
                 pct = (score / 3.0) * 100
 
