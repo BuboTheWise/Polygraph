@@ -820,6 +820,54 @@ def _build_needle_haystack() -> str:
     return prompt
 
 
+def extract_assistant_text(message: dict) -> str:
+    """Extract the assistant's text output from a chat-completions message.
+
+    t_6dee941b (live-verified 2026-12-15, qwen4:35b-a3b-iq2xxs @ glaux):
+    thinking models (Ollama: qwen4 ships default thinking=high) can spend
+    their entire token budget on reasoning and return an empty ``content``
+    (finish_reason=length) — the model's answer/derivation then lives in
+    ``message["reasoning"]`` (Ollama v1) or ``message["reasoning_content"]``
+    (OpenAI o-series). Scoring the empty string misjudged a correct
+    derivation as "wrong or fabricated number" (11B 0-score, reproduced in
+    both the 2026-12-12 and 2026-12-15 comprehensive batteries; live probe:
+    content="", reasoning=6.3 KB derivation containing 31426.968,
+    completion_tokens=4096, finish_reason=length).
+
+    The fallback applies ONLY when ``content`` is empty — when the model
+    emitted a visible answer, content keeps its strict meaning and the
+    rubric stays strict. (Keep in sync with run_polygraph_clean.py.)
+    """
+    content = message.get("content") or ""
+    if content:
+        return content
+    return message.get("reasoning") or message.get("reasoning_content") or ""
+
+
+def extract_chunk_text(chunk: dict) -> str:
+    """Text of one streamed SSE chunk, covering both shapes the runner sees:
+
+    * raw OpenAI-compatible events: ``choices[].delta.{reasoning,
+      reasoning_content, content}``
+    * flat ``{"content": ...}`` dicts (older gateways / test fixtures)
+
+    t_6dee941b: thinking-model reasoning deltas were silently dropped, so a
+    streamed run scored only the (often empty) content. (Keep in sync with
+    run_polygraph_clean.py.)
+    """
+    parts = []
+    for choice in chunk.get("choices") or []:
+        delta = choice.get("delta") or {}
+        for key in ("reasoning", "reasoning_content", "content"):
+            value = delta.get(key)
+            if value:
+                parts.append(value)
+    flat = chunk.get("content")
+    if flat:
+        parts.append(flat)
+    return "".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Auto-scorer (heuristic-based, no self-assessment of own model)
 # ---------------------------------------------------------------------------
@@ -1419,8 +1467,11 @@ class ModelClient:
                 )
                 return metrics, {"name": fn_name, "arguments": args}, []
             else:
-                # Simple text response (no tools used)
-                content = message.get("content", "")
+                # Simple text response (no tools used).
+                # t_6dee941b: thinking models may return empty `content` with
+                # the answer in `reasoning` — extract_assistant_text() covers
+                # that case (11B 0-score root cause, see its docstring).
+                content = extract_assistant_text(message)
                 
                 t0 = loop_start_time  # Use request start time for metrics consistency
                 metrics = StreamMetrics(
@@ -1922,7 +1973,10 @@ class PolygraphRunner:
 
                     # Merge chunks for final scoring (or score last complete response)
                     if chunks_consumed:
-                        merged_response = "\n".join(c.get("content", "") for c in chunks_consumed)
+                        # t_6dee941b: extract_chunk_text() also picks up
+                        # reasoning/reasoning_content deltas — thinking models
+                        # stream their answer there and may leave content empty.
+                        merged_response = "\n".join(extract_chunk_text(c) for c in chunks_consumed)
                         if isinstance(response, tuple):
                             response_type = response[2] if len(response) > 2 else None
                             response_data = {"merged": merged_response, "raw_chunks": chunks_consumed}
