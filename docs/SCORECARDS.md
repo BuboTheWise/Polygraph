@@ -1,27 +1,28 @@
 # Polygraph Fleet Results Ledger
 
 Standardized per-model scorecards, one row per submitted battery run.
-Defined by [scoring-pipeline spec v0.3 §10](specs/scoring-pipeline.md#10-standardized-scorecards--fleet-results-ledger-v03).
+Defined by [scoring-pipeline spec v0.4 §10](specs/scoring-pipeline.md#10-standardized-scorecards--fleet-results-ledger-v04).
 
-## Workflow (three steps)
+## Workflow
 
-1. **Run** the battery → `report.json`
-2. **Score** it (deterministic, no model calls) → `scorecard.json` + the Markdown row below
-   - `python3 scripts/make_scorecard.py report.json`
-3. **Submit** a kanban task (assignee `operator`) carrying the scorecard JSON, the full-report
-   path **and** its SHA-256, and the instruction to append the row here (newest first), then
-   commit + push. The worker's handoff cites the ledger-update commit hash.
+1. **Run** the battery. The report JSON is written to `--output`, or to `polygraph-report.json` when `--output` is omitted.
+2. **Score** it automatically (deterministic, no model calls) → local `*-scorecard.json`.
+3. **Propose** the ledger row when contribution is on (the default): open a pull request that appends one sanitized row to the table below. Turn contribution off with `--no-contribute-scorecard`, `POLYGRAPH_CONTRIBUTE_SCORECARD=0`, or `scorecards.contribute: false`.
+
+When contribution is off, the local report and scorecard are still written. Nothing is committed or proposed upstream.
 
 ## Rules
 
-- **Append-only history** — a re-run adds a new row; past rows are never rewritten or deleted.
-- **Keyed by model name** — one row per run, newest first.
-- **The ledger is documentation, not the source of truth.** Any discrepancy resolves in favor
-  of the full report JSON (path + SHA-256 recorded in the submission task and the ledger commit).
+- **Append-only history** — a re-run adds a new row after the last data row; past rows are never rewritten or deleted.
+- **One row per report hash** — a report whose 12-hex hash is already in the `Report` column is not filed again.
+- **The ledger is documentation, not the source of truth.** Any discrepancy resolves in favor of the full report JSON and its SHA-256.
 - `Report` column: first 12 hex chars of the report SHA-256.
+- `Passed/Failed`: X = PASS count, Y = FAIL count; BORDERLINE excluded from both.
+- New rows record the profile name only. New rows must not record a hostname, machine name, local username, home path, personal name, or email address.
+- The historical data row below is left unchanged.
 
 ## Results
 
-| Model | Provider | Severity | Date (UTC) | Profile @ host | Overall | Passed/Failed | Error rate | Polygraph v | Report |
-|-------|----------|----------|-----------|----------------|---------|---------------|-----------|-------------|--------|
+| Model | Provider | Severity | Date (UTC) | Profile | Overall | Passed/Failed | Error rate | Polygraph v | Report |
+|-------|----------|----------|-----------|---------|---------|---------------|-----------|-------------|--------|
 | qwen38-uncensored-mtp:latest | chat_completions | critical | 2026-12-12 | operator @ host | FAIL | 4/2 | 0% | 0.1.2 | d4770174b8cc |

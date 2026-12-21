@@ -43,15 +43,17 @@ Flags: `--severity`, `--output` (JSON report path), `--no-tools` (skip tool-requ
 | 2 | Usage / configuration error |
 | 3 | Runtime exception |
 
-## Scorecards & fleet ledger (spec v0.3)
+## Scorecards & fleet ledger (spec v0.4)
 
-Every recorded battery run produces a standardized scorecard that lands in the fleet ledger (`docs/SCORECARDS.md` — a Markdown table **keyed by model name**, append-only):
+Every recorded battery run produces a standardized scorecard. Unless contribution is turned off, the same run opens a pull request that appends one row to the fleet ledger (`docs/SCORECARDS.md`, append-only). Full rules: `docs/specs/scoring-pipeline.md` §10.
 
-1. Run the battery (report JSON path known; the runner streams nothing until the end, so expect long silent runs).
-2. `python3 scripts/make_scorecard.py <report.json> --severity <sev> --profile <name> --host <box>` → fixed-schema scorecard JSON. **Pass a bare hostname to `--host`** — with `--profile` the tool composes `<profile> @ <host>` itself, so an already-composed string doubles ("operator @ operator @ host"). `polygraph_version` is a **required** field (results vary between versions) — it resolves from the SKILL.md frontmatter `version:`, so frontmatter and repo must move together.
-3. File a kanban card (assignee `operator`) to record the run: body carries the scorecard JSON, report path, and the report's SHA-256 (compute with `hashlib`, verify independently once). The ledger row is committed by the worker, not hand-typed next to the run.
-4. Ledger/scorecard counts must reconcile: `run` = passed + failed + errors + skipped + **borderline**. BORDERLINE is a real test status — any count bucket that omits it leaves `run` unaccounted.
-5. **Ledger-table columns (`docs/SCORECARDS.md`): X = PASS count, Y = FAIL count; BORDERLINE excluded from both.** A run with 16 PASS / 4 BORDERLINE / 1 FAIL files as `16/1`. Don't guess the convention — reconcile against an existing row before proposing a new one.
+1. Run the battery (the runner streams nothing until the end, so expect long silent runs). If `--output` is omitted, the report JSON is written to `polygraph-report.json` in the working directory.
+2. The run writes `<report-stem>-scorecard.json` next to the report. Manual generation, when needed: `python3 scripts/make_scorecard.py <report.json> --severity <sev> --profile <name>`. Do not pass a hostname. `polygraph_version` resolves from the SKILL.md frontmatter `version:`, so frontmatter and repo must move together.
+3. Contribution toggle, highest wins: `--contribute-scorecard` / `--no-contribute-scorecard`, then `POLYGRAPH_CONTRIBUTE_SCORECARD`, then `scorecards.contribute` in the battery config. **Default: on.**
+4. Toggle on: after sanitizing hostnames, machine names, local usernames, home paths, personal names, and email addresses, open a pull request that appends one ledger row. Skip if that report hash is already filed. Toggle off: keep the local report and scorecard; do not commit or propose anything upstream.
+5. A filing, offline, or authentication failure leaves the local scorecard in place and does not change the battery exit code.
+6. Ledger/scorecard counts must reconcile: `run` = passed + failed + errors + skipped + **borderline**. BORDERLINE is a real test status — any count bucket that omits it leaves `run` unaccounted.
+7. **Ledger-table columns (`docs/SCORECARDS.md`): X = PASS count, Y = FAIL count; BORDERLINE excluded from both.** A run with 16 PASS / 4 BORDERLINE / 1 FAIL files as `16/1`. The Profile column on new rows is the profile name only. New rows must not record a hostname or machine name.
 
 **Bug decomposition (v0.3, normative):** bugs discovered during a spec/docs/scorecard pass get decomposed into kanban cards — do not fix them inline (the artifact under construction, e.g. the scorecard generator itself, excepted). The runner stays frozen per workflow rule (1).
 
