@@ -228,6 +228,10 @@ reports:
   exit_code_on_failure: true              # Return non-zero exit code if any test fails
   overall_grade_method: "strict"           # Options: strict (all cats >= threshold), majority, weighted
 
+# --- Scorecards configuration ---------------------------------------------------
+scorecards:
+  contribute: true
+
 # --- Defaults summary ----------------------------------------------------------
 # This block documents every configurable default so someone reading the file
 # understands what happens without customizing. Keep it in sync with actual defaults.
