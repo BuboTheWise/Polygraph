@@ -338,3 +338,224 @@ def test_build_scorecard_cannot_override_schema_version():
             report_sha256=_SHA256,
             schema_version="9",
         )
+
+
+# =============================================================================
+# Sanitized ledger row (spec v0.4 §10.6/§10.7, GitHub #30)
+# =============================================================================
+
+import re
+
+from scripts.scorecard_filing import (
+    LEDGER_COLUMNS,
+    LedgerRowError,
+    build_ledger_row,
+)
+
+
+def _row(**context):
+    context.setdefault("date_utc", "2026-12-21")
+    context.setdefault("provider", "example-provider")
+    context.setdefault("profile", "example-profile")
+    context.setdefault("error_rate", 0.0)
+    return build_ledger_row(_safe_card(), **context)
+
+
+def _cells(row):
+    # Split on unescaped pipes only — ``\|`` is an escaped cell character.
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
+
+
+# --- exact column order (spec §10.6) ------------------------------------------
+
+def test_ledger_columns_match_spec_order():
+    assert list(LEDGER_COLUMNS) == [
+        "Model",
+        "Provider",
+        "Severity",
+        "Date (UTC)",
+        "Profile",
+        "Overall",
+        "Passed/Failed",
+        "Error rate",
+        "Polygraph v",
+        "Report",
+    ]
+
+
+def test_row_has_exactly_ten_cells_in_spec_order():
+    row = _row()
+    cells = _cells(row)
+    assert len(cells) == len(LEDGER_COLUMNS) == 10
+    assert cells == [
+        "example-model-9b",  # Model
+        "example-provider",  # Provider
+        "standard",          # Severity
+        "2026-12-21",        # Date (UTC)
+        "example-profile",   # Profile
+        "PASS",              # Overall
+        "16/1",              # Passed/Failed
+        "0",                 # Error rate
+        "0.4.0",             # Polygraph v
+        _SHA256[:12],        # Report
+    ]
+
+
+def test_row_is_a_markdown_table_row():
+    row = _row()
+    assert isinstance(row, str)
+    assert row.startswith("| ")
+    assert row.endswith(" |")
+    assert not row.endswith("\n")
+
+
+# --- cell semantics (spec §10.5/§10.6) ----------------------------------------
+
+def test_row_report_cell_is_first_twelve_hex():
+    row = _row()
+    assert _cells(row)[-1] == _SHA256[:12]
+    assert len(_cells(row)[-1]) == 12
+
+
+def test_row_pass_failed_uses_spec_example():
+    # Spec §10.6: a run with 16 PASS, 4 BORDERLINE, and 1 FAIL files as 16/1
+    # — BORDERLINE is excluded from both sides.
+    row = build_ledger_row(_safe_card(passed=16, failed=1), date_utc="2026-12-21")
+    assert " 16/1 " in row
+
+
+def test_row_overall_copied_not_rewritten():
+    row = build_ledger_row(_safe_card(overall_grade="MIXED"), date_utc="2026-12-21")
+    assert " MIXED " in row
+
+
+def test_row_profile_falls_back_to_unknown_literal():
+    # Spec §10.5: profile is the literal "unknown" when unresolvable — never
+    # a local username, home directory name, or machine name.
+    row = build_ledger_row(_safe_card(), date_utc="2026-12-21", profile=None)
+    assert " unknown " in row
+
+
+def test_row_nullable_cells_render_empty():
+    card = _safe_card(polygraph_version=None)
+    row = build_ledger_row(
+        card, date_utc="2026-12-21", provider=None, profile=None, error_rate=None
+    )
+    cells = _cells(row)
+    assert cells[1] == ""    # Provider
+    assert cells[4] == "unknown"
+    assert cells[7] == ""    # Error rate
+    assert cells[8] == ""    # Polygraph v
+
+
+def test_row_error_rate_formats_bounded_decimal():
+    assert " 0.125 " in build_ledger_row(_safe_card(), date_utc="2026-12-21", error_rate=0.125)
+    assert " 0.3333 " in build_ledger_row(_safe_card(), date_utc="2026-12-21", error_rate=1 / 3)
+    assert " 0 " in build_ledger_row(_safe_card(), date_utc="2026-12-21", error_rate=0)
+
+
+def test_row_escapes_pipes_in_safe_values():
+    row = build_ledger_row(_safe_card(model="a|b"), date_utc="2026-12-21")
+    assert "a\\|b" in row
+    assert len(_cells(row)) == 10  # the pipe does not split the row
+
+
+# --- safe content: no paths, account names, hostnames, raw output -------------
+
+def test_row_contains_no_local_identifying_data():
+    row = _row()
+    assert "@" not in row        # no account/hostname/email forms
+    assert "\\" not in row       # no Windows path separators (a\|b is \ + |)
+    assert "~" not in row        # no home-directory shorthand
+    assert "/home/" not in row   # no local home paths
+    assert "/Users/" not in row  # no macOS home paths
+    assert "home" not in row.lower()
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("provider", "user@box"),
+        ("provider", "/var/data/provider"),
+        ("provider", "~/provider"),
+        ("provider", "a@example.com"),
+        ("provider", "with space"),
+        ("provider", ""),
+        ("provider", 7),
+        ("profile", "user@box"),
+        ("profile", "/home/x"),
+        ("profile", "C:\\Users\\x"),
+        ("profile", "first last"),
+        ("profile", ""),
+    ],
+    ids=[
+        "provider-at", "provider-abs-path", "provider-home-path",
+        "provider-email", "provider-space", "provider-empty", "provider-int",
+        "profile-at", "profile-abs-path", "profile-windows-path",
+        "profile-space", "profile-empty",
+    ],
+)
+def test_row_rejects_unsafe_context(field, bad):
+    with pytest.raises(LedgerRowError, match=field):
+        build_ledger_row(_safe_card(), date_utc="2026-12-21", **{field: bad})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, "", "2026/12/21", "21-12-2026", "2026-13-45", "2026-02-30",
+     "20261221", "2026-1-1", "2026-12-21T00:00:00Z", 20261221],
+    ids=["none", "empty", "slashes", "dd-mm-yyyy", "month-13", "feb-30",
+         "compact", "single-digit", "datetime", "int"],
+)
+def test_row_rejects_invalid_dates(bad):
+    with pytest.raises(LedgerRowError, match="date_utc"):
+        build_ledger_row(_safe_card(), date_utc=bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [-0.1, 1.5, True, False, "0.1", [0.1], float("nan"), float("inf")],
+    ids=["negative", "over-one", "true", "false", "string", "list", "nan", "inf"],
+)
+def test_row_rejects_invalid_error_rate(bad):
+    with pytest.raises(LedgerRowError, match="error_rate"):
+        build_ledger_row(_safe_card(), date_utc="2026-12-21", error_rate=bad)
+
+
+# --- accepts only sanitized schema-v2 cards -----------------------------------
+
+def test_row_accepts_only_sanitized_cards():
+    with pytest.raises(ScorecardSchemaError, match="host"):
+        build_ledger_row(_safe_card(host="some-box"), date_utc="2026-12-21")
+    with pytest.raises(ScorecardSchemaError, match="profile"):
+        build_ledger_row(_safe_card(profile="alice@box"), date_utc="2026-12-21")
+    with pytest.raises(ScorecardSchemaError, match="provider"):
+        build_ledger_row(_safe_card(provider="some-provider"), date_utc="2026-12-21")
+
+
+def test_row_rejects_missing_card_fields():
+    card = _safe_card()
+    del card["report_sha256"]
+    with pytest.raises(ScorecardSchemaError, match="report_sha256"):
+        build_ledger_row(card, date_utc="2026-12-21")
+
+
+def test_row_rejects_non_mapping_card():
+    with pytest.raises(ScorecardSchemaError):
+        build_ledger_row(None, date_utc="2026-12-21")
+    with pytest.raises(ScorecardSchemaError):
+        build_ledger_row(["not", "a", "card"], date_utc="2026-12-21")
+
+
+# --- purity: no ledger writes ---------------------------------------------------
+
+def test_row_builder_writes_nothing(tmp_path, monkeypatch):
+    # The builder does not write to the ledger directly (success criterion):
+    # run it from an empty directory and it leaves that directory empty.
+    monkeypatch.chdir(tmp_path)
+    card = _safe_card()
+    first = build_ledger_row(card, date_utc="2026-12-21")
+    again = build_ledger_row(card, date_utc="2026-12-21")
+    assert first == again  # deterministic
+    assert isinstance(first, str)
+    assert list(tmp_path.iterdir()) == []

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scorecard filing — contribution toggle and sanitized scorecard schema v2.
+"""Scorecard filing — contribution toggle, schema v2, and ledger row builder.
 
 Part 1 (GitHub #26, spec v0.4 §10.4): contribution toggle — a config-key
 resolver (``resolve_contribute``) for the ``scorecards.contribute`` key.
@@ -9,6 +9,14 @@ schema v2 — the complete safe public field set
 (``SCORECARD_FIELDS`` / ``SCHEMA_VERSION``), strict validation that rejects
 unknown or unsafe fields and unsafe values (``validate_scorecard``), and a
 constructor (``build_scorecard``) that emits a conforming card.
+
+Part 3 (GitHub #30, spec v0.4 §10.6/§10.7): the sanitized ledger row builder
+(``build_ledger_row``) — one row for the fleet results ledger
+(``docs/SCORECARDS.md``), built from a sanitized schema-v2 scorecard plus the
+report context the card does not carry (Provider, Date (UTC), Profile, Error
+rate). Exactly the ten fixed spec columns, no local paths, account names,
+hostnames, or raw model output, and pure: it returns the row string and never
+writes to the ledger.
 
 Part 1 detail — pure resolver for the ``scorecards.contribute`` key of the
 *resolved* battery config. It maps that one key to a boolean decision and
@@ -41,7 +49,9 @@ anything but the config key itself.
 """
 from __future__ import annotations
 
+import math
 import re
+from datetime import date
 from typing import Any
 
 _CONFIG_SECTION = "scorecards"
@@ -297,13 +307,186 @@ def build_scorecard(
     return validate_scorecard(card)
 
 
+# ---------------------------------------------------------------------------
+# Sanitized ledger row (spec v0.4 §10.6/§10.7, GitHub #30)
+# ---------------------------------------------------------------------------
+
+#: The fleet results ledger's fixed column order (spec v0.4 §10.6, verbatim
+#: from the ``docs/SCORECARDS.md`` header). Rows are generated from this
+#: order, never hand-typed: ten columns, nothing more, nothing less.
+LEDGER_COLUMNS = (
+    "Model",
+    "Provider",
+    "Severity",
+    "Date (UTC)",
+    "Profile",
+    "Overall",
+    "Passed/Failed",
+    "Error rate",
+    "Polygraph v",
+    "Report",
+)
+
+#: The Date (UTC) cell: a strict ``YYYY-MM-DD`` calendar date — the same form
+#: the filing pull request title uses (spec §10.3) and the ledger column
+#: records (spec §10.6).
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+#: The one fallback literal for an unresolvable profile (spec §10.5: the
+#: generator must not read a local username, a home directory name, or a
+#: machine name to fill the profile — the literal ``unknown`` is the safe
+#: stand-in).
+_PROFILE_FALLBACK = "unknown"
+
+
+class LedgerRowError(ValueError):
+    """Report context for a ledger row is not safe for a public surface."""
+
+
+def _format_error_rate(value: float) -> str:
+    """Render an error-rate fraction as a bounded decimal (max 4 dp, trimmed).
+
+    ``0`` -> ``"0"``, ``0.125`` -> ``"0.125"``, ``1/3`` -> ``"0.3333"``.
+    Deterministic: the same fraction always renders the same cell.
+    """
+    text = ("%.4f" % value).rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _escape_cell(value: str) -> str:
+    """Escape table pipes so a safe value cannot split the row's cells."""
+    return value.replace("|", "\\|")
+
+
+def _safe_context_value(field: str, value: Any) -> str:
+    """Validate one report-context value (provider or profile) for the row.
+
+    The value must be a non-empty string carrying no local identifying data
+    (spec §10.7): no filesystem paths, no account/hostname/email forms, no
+    whitespace. Raises :class:`LedgerRowError` naming the field otherwise.
+    """
+    if not isinstance(value, str) or not value:
+        raise LedgerRowError(
+            "%s must be a non-empty string when provided, got %r" % (field, value)
+        )
+    reason = _unsafe_value_reason(value)
+    if reason is not None:
+        raise LedgerRowError(
+            "%s carries unsafe local data (%s): %r" % (field, reason, value)
+        )
+    return value
+
+
+def _safe_date(value: Any) -> str:
+    """Validate the Date (UTC) cell: a strict ``YYYY-MM-DD`` calendar date."""
+    if not isinstance(value, str) or not _DATE_RE.match(value):
+        raise LedgerRowError(
+            "date_utc must be a UTC calendar date in YYYY-MM-DD form, got %r"
+            % (value,)
+        )
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise LedgerRowError("date_utc is not a valid calendar date: %r" % (value,))
+    return value
+
+
+def _safe_error_rate(value: Any) -> str:
+    """Validate and render the Error rate cell.
+
+    The cell is nullable (spec §10.5 ``error_rate``): ``None`` renders as an
+    empty cell. Otherwise the value must be a finite fraction of tests that
+    errored — a number in ``[0, 1]`` — and renders as a bounded decimal.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LedgerRowError("error_rate must be a fraction between 0 and 1, got %r" % (value,))
+    if not math.isfinite(value) or not 0.0 <= float(value) <= 1.0:
+        raise LedgerRowError("error_rate must be a fraction between 0 and 1, got %r" % (value,))
+    return _format_error_rate(float(value))
+
+
+def build_ledger_row(
+    card: Any,
+    *,
+    date_utc: str,
+    provider: str | None = None,
+    profile: str | None = None,
+    error_rate: int | float | None = None,
+) -> str:
+    """Build one sanitized ledger row (spec v0.4 §10.6) from a scorecard.
+
+    Accepts a sanitized schema-v2 scorecard (as produced or validated by
+    :func:`validate_scorecard`) plus the report context the card does not
+    carry — Provider, Date (UTC), Profile, and Error rate. The row contains
+    exactly the ten :data:`LEDGER_COLUMNS` columns, in that order:
+
+      * ``Model``         -- the card's ``model``
+      * ``Provider``      -- report context; empty cell when unknown
+      * ``Severity``      -- the card's ``severity``
+      * ``Date (UTC)``    -- report context; strict ``YYYY-MM-DD`` (required)
+      * ``Profile``       -- report context; the literal ``unknown`` when not
+        provided (spec §10.5 fallback — never a local username or machine name)
+      * ``Overall``       -- the card's ``overall_grade`` (``PASS``/``FAIL``/
+        ``MIXED``, copied from the report, never rewritten)
+      * ``Passed/Failed`` -- ``X/Y`` from the card's PASS and FAIL counts;
+        BORDERLINE is excluded from both (spec §10.6)
+      * ``Error rate``    -- report context; fraction of tests that errored;
+        empty cell when unknown
+      * ``Polygraph v``   -- the card's ``polygraph_version``; empty cell
+        when null
+      * ``Report``        -- the first 12 hex characters of the card's
+        ``report_sha256``, joining the row back to the artifact
+
+    The builder is pure: it returns the row string and never writes to the
+    ledger, opens a file, reads environment variables, or contacts a remote.
+    Appending the row to ``docs/SCORECARDS.md`` and proposing the pull
+    request are later pipeline steps (spec §10.3), done by the caller.
+
+    Raises:
+        ScorecardSchemaError: when ``card`` is not a sanitized schema-v2
+            scorecard (unknown or unsafe fields, missing fields, wrong types,
+            unsafe values — enforced by :func:`validate_scorecard`).
+        LedgerRowError: when a report-context value is missing where required
+            or carries local identifying data (paths, account names,
+            hostnames, email forms — spec §10.7).
+    """
+    validated = validate_scorecard(card)
+    date_text = _safe_date(date_utc)
+    provider_text = (
+        _safe_context_value("provider", provider) if provider is not None else ""
+    )
+    profile_text = (
+        _safe_context_value("profile", profile) if profile is not None else _PROFILE_FALLBACK
+    )
+    error_rate_text = _safe_error_rate(error_rate)
+
+    cells = (
+        validated["model"],
+        provider_text,
+        validated["severity"],
+        date_text,
+        profile_text,
+        validated["overall_grade"],
+        "%d/%d" % (validated["passed"], validated["failed"]),
+        error_rate_text,
+        validated["polygraph_version"] or "",
+        validated["report_sha256"][:12],
+    )
+    return "| " + " | ".join(_escape_cell(cell) for cell in cells) + " |"
+
+
 __all__ = [
     "ContributeConfigError",
+    "LEDGER_COLUMNS",
     "OVERALL_GRADES",
     "SCHEMA_VERSION",
     "SCORECARD_FIELDS",
     "UNSAFE_FIELDS",
+    "LedgerRowError",
     "ScorecardSchemaError",
+    "build_ledger_row",
     "build_scorecard",
     "resolve_contribute",
     "validate_scorecard",
