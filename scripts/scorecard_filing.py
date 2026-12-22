@@ -28,6 +28,15 @@ model output, and every other non-core field — are dropped. The local
 identifiers are supplied by the caller: the sanitizer never calls a hostname
 lookup and never reads the ``USER`` environment variable.
 
+Part 5 (GitHub #34, spec v0.4 §10.6/§10.8): ledger append and
+duplicate-hash skip — ``is_report_filed`` (the ledger half of the §10.8
+rule: a report is already filed when any data row's ``Report`` cell equals
+the first 12 hex of its ``report_sha256``), ``append_ledger_row`` (one row
+after the last data row, existing lines byte-for-byte, no file written),
+and ``file_ledger_row`` — the filing decision: contribution off leaves the
+ledger unchanged, a duplicate hash skips the append, otherwise exactly one
+sanitized row is appended.
+
 Part 1 detail — pure resolver for the ``scorecards.contribute`` key of the
 *resolved* battery config. It maps that one key to a boolean decision and
 does nothing else: no
@@ -61,6 +70,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -601,9 +611,193 @@ def sanitize_scorecard(
     }
 
 
+# ---------------------------------------------------------------------------
+# Ledger append + duplicate-hash skip (spec v0.4 §10.6/§10.8, GitHub #34)
+# ---------------------------------------------------------------------------
+
+#: Outcomes of a filing attempt (machine-checkable action labels).
+FILING_APPENDED = "appended"                  # exactly one row was appended
+FILING_SKIPPED_DUPLICATE = "skipped_duplicate"  # §10.8: hash already in ledger
+FILING_NOT_CONTRIBUTING = "not_contributing"  # §10.4: contribution off
+FILING_ACTIONS = (
+    FILING_APPENDED,
+    FILING_SKIPPED_DUPLICATE,
+    FILING_NOT_CONTRIBUTING,
+)
+
+#: A line that is a markdown table row: starts and ends with an unescaped pipe.
+_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+
+
+class LedgerAppendError(ValueError):
+    """The ledger has no table to append to (missing header or separator)."""
+
+
+@dataclass(frozen=True)
+class FilingResult:
+    """Outcome of one filing attempt against the contribution ledger.
+
+    action        -- one of :data:`FILING_ACTIONS`
+    ledger_text   -- the ledger text to persist: the original unchanged when
+                     nothing was appended, the extended text when a row was
+    row           -- the appended row; ``None`` when the ledger was left
+                     unchanged (duplicate skip or contribution off)
+    """
+
+    action: str
+    ledger_text: str
+    row: str | None
+
+
+def _split_row(line: str) -> tuple[str, ...]:
+    """Split one markdown table row into cells, honoring escaped pipes.
+
+    ``\\|`` inside a cell is a cell character (see :func:`_escape_cell`),
+    not a cell boundary. Surrounding whitespace on cells is stripped.
+    """
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text) and text[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if char == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(char)
+        i += 1
+    cells.append("".join(buf).strip())
+    return tuple(cells)
+
+
+def _report_cells(ledger_text: str) -> tuple[str, ...]:
+    """The ``Report`` cell (last column) of every data row in the ledger.
+
+    The ledger table has a fixed format (spec §10.6): a header row, a
+    separator row, then data rows. The first two table rows are the header
+    and the separator and are never data; every later table row is a data
+    row. A ledger with fewer than two table rows carries no data rows.
+    """
+    table_rows = [
+        line for line in ledger_text.splitlines() if _TABLE_ROW_RE.match(line)
+    ]
+    return tuple(_split_row(row)[-1] for row in table_rows[2:])
+
+
+def is_report_filed(ledger_text: str, card: Any) -> bool:
+    """Spec §10.8: is this report already filed in the ledger?
+
+    True when the ``Report`` cell of any ledger data row equals the first
+    12 hex characters of this card's ``report_sha256``. A model-name match
+    is *not* a duplicate (spec §10.6: the model is not a uniqueness key).
+
+    Validates ``card`` against schema v2 first, so a non-sanitized card is
+    a :class:`ScorecardSchemaError`, not a "not filed" answer. Pure: no
+    I/O, no environment reads, no writes.
+    """
+    validated = validate_scorecard(card)
+    prefix = validated["report_sha256"][:12]
+    return any(cell == prefix for cell in _report_cells(ledger_text))
+
+
+def append_ledger_row(ledger_text: str, row: str) -> str:
+    """Return ``ledger_text`` with ``row`` appended after the last data row.
+
+    Append-only (spec §10.6): existing lines — header, separator, every
+    data row, and any prose around the table — come through byte-for-byte;
+    the new row is inserted after the last table row. The function does
+    not write any file: it returns the text and the caller persists it.
+
+    Raises:
+        LedgerAppendError: when the ledger has fewer than two table rows
+            (no header and separator to append under) — appending to such
+            a ledger is a filing failure (spec §10.9), not a silent guess.
+    """
+    lines = ledger_text.splitlines(keepends=True)
+    table_idx = [i for i, line in enumerate(lines) if _TABLE_ROW_RE.match(line)]
+    if len(table_idx) < 2:
+        raise LedgerAppendError(
+            "ledger has no header and separator table row to append under"
+        )
+    last = table_idx[-1]
+    line = lines[last]
+    if line.endswith("\r\n"):
+        lines = lines[: last + 1] + [row + "\r\n"] + lines[last + 1:]
+    elif line.endswith("\n"):
+        lines = lines[: last + 1] + [row + "\n"] + lines[last + 1:]
+    else:
+        # The last table row is the final line with no trailing newline:
+        # separate it from the new row, keep the no-final-newline form.
+        lines = lines[:last] + [line + "\n" + row] + lines[last + 1:]
+    return "".join(lines)
+
+
+def file_ledger_row(
+    ledger_text: str,
+    card: Any,
+    *,
+    contribute: bool,
+    date_utc: str,
+    provider: str | None = None,
+    profile: str | None = None,
+    error_rate: int | float | None = None,
+) -> FilingResult:
+    """File one sanitized ledger row — or skip — per spec §10.6/§10.8.
+
+    The composition point for the GitHub #34 success criteria:
+
+      * ``contribute`` is ``False`` (contribution toggle off, §10.4): the
+        ledger text is returned unchanged — no row is built or appended.
+      * the report hash is already in the ledger (§10.8): the ledger text
+        is returned unchanged — the report is already filed and no second
+        row is created.
+      * otherwise: exactly one sanitized row (from
+        :func:`build_ledger_row`) is appended after the last data row, and
+        every existing ledger line comes through byte-for-byte.
+
+    ``contribute`` is the caller's resolved toggle decision — the CLI flag,
+    environment variable, and ``scorecards.contribute`` config key are
+    composed by the caller per §10.4; this function owns no tier itself.
+
+    The card is validated against schema v2 before anything else, so a
+    non-sanitized card is a :class:`ScorecardSchemaError` in every
+    contribution state. Report-context values carry the same contract as
+    :func:`build_ledger_row` (:class:`LedgerRowError` on violation). No
+    files are written and no remote is contacted: the caller persists
+    ``result.ledger_text`` and proposes the pull request (§10.3).
+    """
+    validated = validate_scorecard(card)
+    if not contribute:
+        return FilingResult(FILING_NOT_CONTRIBUTING, ledger_text, None)
+    if is_report_filed(ledger_text, validated):
+        return FilingResult(FILING_SKIPPED_DUPLICATE, ledger_text, None)
+    row = build_ledger_row(
+        validated,
+        date_utc=date_utc,
+        provider=provider,
+        profile=profile,
+        error_rate=error_rate,
+    )
+    return FilingResult(FILING_APPENDED, append_ledger_row(ledger_text, row), row)
+
+
 __all__ = [
     "ContributeConfigError",
     "EMAIL_LITERAL",
+    "FILING_ACTIONS",
+    "FILING_APPENDED",
+    "FILING_NOT_CONTRIBUTING",
+    "FILING_SKIPPED_DUPLICATE",
     "LEDGER_COLUMNS",
     "OVERALL_GRADES",
     "PATH_LITERAL",
@@ -611,10 +805,15 @@ __all__ = [
     "SCHEMA_VERSION",
     "SCORECARD_FIELDS",
     "UNSAFE_FIELDS",
+    "FilingResult",
+    "LedgerAppendError",
     "LedgerRowError",
     "ScorecardSchemaError",
+    "append_ledger_row",
     "build_ledger_row",
     "build_scorecard",
+    "file_ledger_row",
+    "is_report_filed",
     "resolve_contribute",
     "sanitize_scorecard",
     "sanitize_text",

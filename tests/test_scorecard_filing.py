@@ -819,3 +819,259 @@ def test_sanitize_then_validate_flags_values_that_survive():
     card = _safe_card(model="alice@box")
     with pytest.raises(ScorecardSchemaError, match="model"):
         validate_scorecard(sanitize_scorecard(card))
+
+
+# =============================================================================
+# Ledger append + duplicate-hash skip (spec v0.4 §10.6/§10.8, GitHub #34)
+# =============================================================================
+
+from scripts.scorecard_filing import (
+    FILING_ACTIONS,
+    FILING_APPENDED,
+    FILING_NOT_CONTRIBUTING,
+    FILING_SKIPPED_DUPLICATE,
+    FilingResult,
+    LedgerAppendError,
+    append_ledger_row,
+    file_ledger_row,
+    is_report_filed,
+)
+
+# The one historical row of docs/SCORECARDS.md — public text from the
+# existing ledger, safe to reuse in tests.
+_HISTORICAL_ROW = (
+    "| qwen38-uncensored-mtp:latest | chat_completions | critical | 2026-12-12 "
+    "| operator @ host | FAIL | 4/2 | 0% | 0.1.2 | d4770174b8cc |"
+)
+
+
+def _ledger(*rows):
+    # A well-formed ledger: title, header, separator, then data rows.
+    lines = [
+        "# Fleet Results Ledger",
+        "",
+        "| Model | Provider | Severity | Date (UTC) | Profile | Overall "
+        "| Passed/Failed | Error rate | Polygraph v | Report |",
+        "|-------|----------|----------|-----------|---------|---------|---------------"
+        "|-----------|-------------|--------|",
+    ]
+    lines.extend(rows)
+    return "\n".join(lines) + "\n"
+
+
+def _card_with_sha(digest: str):
+    return _safe_card(report_sha256=digest)
+
+
+# --- duplicate detection (spec §10.8) ----------------------------------------
+
+def test_is_report_filed_true_when_a_data_row_carries_the_hash():
+    ledger = _ledger(_HISTORICAL_ROW)
+    card = _card_with_sha("d4770174b8cc" + "a" * 52)
+    assert is_report_filed(ledger, card) is True
+
+
+def test_is_report_filed_false_when_the_hash_is_not_in_the_ledger():
+    ledger = _ledger(_HISTORICAL_ROW)
+    assert is_report_filed(ledger, _safe_card()) is False  # 3f8a1c9d2e4b
+
+
+def test_model_name_match_is_not_a_duplicate():
+    # Spec §10.6: the model is not a uniqueness key; §10.8: only the report
+    # hash decides. The card below matches the historical row's model name.
+    ledger = _ledger(_HISTORICAL_ROW)
+    card = _safe_card(model="qwen38-uncensored-mtp:latest")
+    assert is_report_filed(ledger, card) is False
+
+
+def test_header_and_separator_rows_are_not_data_rows():
+    # A 12-hex value in the header or separator must not count as a filed
+    # report — only data rows carry the Report cell.
+    header = (
+        "| Model | Provider | Severity | Date (UTC) | Profile | Overall "
+        "| Passed/Failed | Error rate | Polygraph v | d4770174b8cc |"
+    )
+    sep = (
+        "|-------|----------|----------|-----------|---------|---------|---------------"
+        "|-----------|-------------|--------|"
+    )
+    ledger = "\n".join(["# L", "", header, sep]) + "\n"
+    assert is_report_filed(ledger, _card_with_sha("d4770174b8cc" + "0" * 52)) is False
+
+
+def test_report_cell_parsing_honors_escaped_pipes():
+    row = (
+        "| a\\|b | example-provider | standard | 2026-01-01 | example-profile "
+        "| PASS | 1/1 | 0 | 0.4.0 | deadbeefcafe |"
+    )
+    ledger = _ledger(row)
+    assert is_report_filed(ledger, _card_with_sha("deadbeefcafe" + "0" * 52)) is True
+
+
+def test_is_report_filed_rejects_unsanitized_cards():
+    with pytest.raises(ScorecardSchemaError, match="host"):
+        is_report_filed(_ledger(), _safe_card(host="some-box"))
+
+
+# --- append mechanics (spec §10.6) --------------------------------------------
+
+def test_append_ledger_row_inserts_after_the_last_data_row():
+    ledger = _ledger(_HISTORICAL_ROW)
+    row = _row()
+    out = append_ledger_row(ledger, row)
+    lines = out.splitlines()
+    assert lines[-1] == row
+    # existing lines come through byte-for-byte (success criterion)
+    assert out.startswith(ledger.rstrip("\n"))
+
+
+def test_append_ledger_row_keeps_prose_after_the_table():
+    ledger = _ledger(_HISTORICAL_ROW) + "\n## Notes\n\nKeep this note.\n"
+    row = _row()
+    out = append_ledger_row(ledger, row)
+    lines = out.splitlines()
+    idx = lines.index(row)
+    assert lines[idx - 1].strip().endswith("d4770174b8cc |")
+    assert lines[idx + 1] == ""
+    assert lines[-1] == "Keep this note."
+
+
+def test_append_ledger_row_under_header_and_separator_only():
+    ledger = _ledger()  # header + separator, zero data rows
+    row = _row()
+    out = append_ledger_row(ledger, row)
+    assert out.splitlines()[-1] == row
+
+
+def test_append_ledger_row_without_trailing_newline():
+    ledger = _ledger(_HISTORICAL_ROW).rstrip("\n")
+    row = _row()
+    out = append_ledger_row(ledger, row)
+    assert not out.endswith("\n")
+    lines = out.splitlines()
+    assert lines[-2].strip().endswith("d4770174b8cc |")
+    assert lines[-1] == row
+
+
+def test_append_ledger_row_requires_a_table():
+    with pytest.raises(LedgerAppendError, match="table"):
+        append_ledger_row("# no table here\n\njust prose\n", _row())
+    with pytest.raises(LedgerAppendError):
+        append_ledger_row("| only a header\n", _row())
+
+
+# --- the filing decision (GitHub #34 success criteria) ------------------------
+
+def test_file_ledger_row_appends_one_row_when_contribution_is_on():
+    ledger = _ledger(_HISTORICAL_ROW)
+    result = file_ledger_row(ledger, _safe_card(), contribute=True, date_utc="2026-12-21")
+    assert result.action == FILING_APPENDED
+    assert isinstance(result, FilingResult)
+    # exactly one new line, appended after the last data row
+    assert len(result.ledger_text.splitlines()) == len(ledger.splitlines()) + 1
+    assert result.ledger_text.splitlines()[-1] == result.row
+    # the appended row carries the card's 12-hex report prefix
+    assert result.row.strip().split("|")[-2].strip() == _SHA256[:12]
+
+
+def test_file_ledger_row_preserves_existing_rows_byte_for_byte():
+    ledger = _ledger(_HISTORICAL_ROW)
+    result = file_ledger_row(ledger, _safe_card(), contribute=True, date_utc="2026-12-21")
+    before = ledger.splitlines()
+    after = result.ledger_text.splitlines()
+    assert after[: len(before)] == before
+    assert result.ledger_text.startswith(ledger.rstrip("\n"))
+
+
+def test_no_row_is_appended_when_contribution_is_off():
+    ledger = _ledger(_HISTORICAL_ROW)
+    result = file_ledger_row(ledger, _safe_card(), contribute=False, date_utc="2026-12-21")
+    assert result.action == FILING_NOT_CONTRIBUTING
+    assert result.ledger_text == ledger  # unchanged
+    assert result.row is None  # no row built at all
+
+
+def test_file_ledger_row_skips_a_row_whose_hash_is_already_filed():
+    # Required duplicate-hash skip test: the ledger already carries
+    # d4770174b8cc, so filing a card with that digest must not append.
+    ledger = _ledger(_HISTORICAL_ROW)
+    card = _card_with_sha("d4770174b8cc" + "0" * 52)
+    result = file_ledger_row(ledger, card, contribute=True, date_utc="2026-12-21")
+    assert result.action == FILING_SKIPPED_DUPLICATE
+    assert result.ledger_text == ledger  # unchanged — no second row
+    assert result.row is None
+
+
+def test_file_ledger_row_rejects_unsanitized_cards():
+    ledger = _ledger()
+    with pytest.raises(ScorecardSchemaError, match="host"):
+        file_ledger_row(
+            ledger, _safe_card(host="some-box"),
+            contribute=True, date_utc="2026-12-21",
+        )
+    # the same in the contribution-off state
+    with pytest.raises(ScorecardSchemaError, match="host"):
+        file_ledger_row(
+            ledger, _safe_card(host="some-box"),
+            contribute=False, date_utc="2026-12-21",
+        )
+
+
+def test_file_ledger_row_carries_ledger_row_errors_for_bad_context():
+    ledger = _ledger()
+    with pytest.raises(LedgerRowError, match="profile"):
+        file_ledger_row(
+            ledger, _safe_card(),
+            contribute=True, date_utc="2026-12-21", profile="user@box",
+        )
+
+
+def test_filing_actions_are_the_only_actions():
+    ledger = _ledger(_HISTORICAL_ROW)
+    card = _safe_card()
+    actions = {
+        file_ledger_row(ledger, card, contribute=True, date_utc="2026-12-21").action,
+        file_ledger_row(ledger, card, contribute=False, date_utc="2026-12-21").action,
+        file_ledger_row(
+            ledger, _card_with_sha("d4770174b8cc" + "0" * 52),
+            contribute=True, date_utc="2026-12-21",
+        ).action,
+    }
+    assert actions == {
+        FILING_APPENDED,
+        FILING_NOT_CONTRIBUTING,
+        FILING_SKIPPED_DUPLICATE,
+    }
+    assert actions <= set(FILING_ACTIONS)
+
+
+def test_repeated_runs_file_each_distinct_hash_once():
+    # Spec §10.8: a re-run that produced a different report hash is a new
+    # row; the same hash again is a skip.
+    ledger = _ledger(_HISTORICAL_ROW)
+    first = file_ledger_row(ledger, _safe_card(), contribute=True, date_utc="2026-12-21")
+    assert first.action == FILING_APPENDED
+    again = file_ledger_row(first.ledger_text, _safe_card(), contribute=True, date_utc="2026-12-21")
+    assert again.action == FILING_SKIPPED_DUPLICATE
+    assert again.ledger_text == first.ledger_text
+    second = file_ledger_row(
+        first.ledger_text, _card_with_sha("ab" * 32),
+        contribute=True, date_utc="2026-12-22",
+    )
+    assert second.action == FILING_APPENDED
+    lines = second.ledger_text.splitlines()
+    assert lines[-1] == second.row
+    assert first.row in lines
+
+
+def test_file_ledger_row_writes_nothing(tmp_path, monkeypatch):
+    # Like the rest of the module: no direct ledger I/O — the caller
+    # persists result.ledger_text. Run from an empty directory and the
+    # directory stays empty.
+    monkeypatch.chdir(tmp_path)
+    result = file_ledger_row(
+        _ledger(_HISTORICAL_ROW), _safe_card(),
+        contribute=True, date_utc="2026-12-21",
+    )
+    assert result.action == FILING_APPENDED
+    assert list(tmp_path.iterdir()) == []
