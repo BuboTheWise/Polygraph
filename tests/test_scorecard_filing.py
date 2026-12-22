@@ -559,3 +559,263 @@ def test_row_builder_writes_nothing(tmp_path, monkeypatch):
     assert first == again  # deterministic
     assert isinstance(first, str)
     assert list(tmp_path.iterdir()) == []
+
+
+# =============================================================================
+# Input sanitization (spec v0.4 §10.7, GitHub #31)
+# =============================================================================
+
+from scripts.scorecard_filing import (
+    EMAIL_LITERAL,
+    PATH_LITERAL,
+    REDACTED_LITERAL,
+    sanitize_scorecard,
+    sanitize_text,
+)
+
+_SANITIZE_KWARGS = dict(
+    local_username="alice", home_dir_name="alice", hostname="devbox-01"
+)
+
+
+# --- replacement literals (spec §10.7) ---------------------------------------
+
+
+def test_replacement_literals_match_spec():
+    assert PATH_LITERAL == "[path]"
+    assert EMAIL_LITERAL == "[email]"
+    assert REDACTED_LITERAL == "[redacted]"
+
+
+# --- string-level sanitization ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/home/alice/reports", "[path]"),
+        ("/var/data/model", "[path]"),
+        ("~/reports/example-model", "[path]"),
+        ("~", "[path]"),
+        (r"C:\Users\alice\model", "[path]"),
+        ("C:/Users/alice/model", "[path]"),
+        ("local-model /var/data/model 9b", "local-model [path] 9b"),
+        ("example-model-9b", "example-model-9b"),  # safe value untouched
+        ("0.4.0", "0.4.0"),
+        ("PASS", "PASS"),
+        ("alice@example.com", "[email]"),
+        (
+            "sent to alice@example.com cc bob@example.org",
+            "sent to [email] cc [email]",
+        ),
+        ("alice@box", "alice@box"),  # no TLD: not an email
+        ("a/b", "a/b"),  # relative fragment: not an absolute path
+        ("https://github.com/repo", "https://github.com/repo"),  # URL: not a local path
+    ],
+    ids=[
+        "home-path",
+        "absolute-path",
+        "tilde-path",
+        "bare-tilde",
+        "windows-backslash",
+        "windows-forward-slash",
+        "embedded-path",
+        "safe-model",
+        "version",
+        "grade",
+        "email",
+        "two-emails",
+        "no-tld",
+        "relative",
+        "url",
+    ],
+)
+def test_sanitize_text_replaces_paths_and_emails(text, expected):
+    assert sanitize_text(text) == expected
+
+
+def test_sanitize_text_redacts_local_identifiers():
+    assert sanitize_text("alice", local_username="alice") == "[redacted]"
+    assert sanitize_text("alice", home_dir_name="alice") == "[redacted]"
+    assert sanitize_text("devbox-01", hostname="devbox-01") == "[redacted]"
+    assert (
+        sanitize_text("model by alice", local_username="alice")
+        == "model by [redacted]"
+    )
+    # An identifier inside a longer word is not a boundary occurrence.
+    assert (
+        sanitize_text("alicerunner-9b", local_username="alice")
+        == "alicerunner-9b"
+    )
+    assert (
+        sanitize_text("example-model-9b", local_username="alice")
+        == "example-model-9b"
+    )
+
+
+def test_sanitize_text_non_string_values_pass_through():
+    assert sanitize_text(None) is None
+    assert sanitize_text(16) == 16
+    assert sanitize_text(True) is True
+
+
+def test_sanitize_text_is_idempotent_and_deterministic():
+    hostile = "ran on devbox-01 from /home/alice by alice <alice@example.com>"
+    once = sanitize_text(hostile, **_SANITIZE_KWARGS)
+    twice = sanitize_text(once, **_SANITIZE_KWARGS)
+    assert once == twice
+    assert once == "ran on [redacted] from [path] by [redacted] <[email]>"
+
+
+# --- card-level sanitization ---------------------------------------------------
+
+
+def test_sanitize_scorecard_hostile_input_path_account_and_hostname():
+    # Required test: hostile input carrying a local path, an account name,
+    # and a hostname (plus raw model output and an email). Every one of
+    # them is gone from the sanitized card, and the safe core's required
+    # values come through unchanged.
+    hostile = {
+        "model": "example-model-9b",
+        "severity": "standard",
+        "overall_grade": "PASS",
+        "passed": 16,
+        "failed": 1,
+        "report_sha256": _SHA256,
+        "polygraph_version": "0.4.0",
+        "schema_version": "2",
+        "host": "devbox-01",  # hostname
+        "hostname": "devbox-01",
+        "username": "alice",  # account name
+        "home": "alice",
+        "local_path": "/home/alice/reports",  # local path
+        "email": "alice@example.com",
+        "raw_model_output": "I believe the answer is 42",
+        "response_excerpt": "excerpt from /home/alice/report.json",
+        "profile": "alice",
+        "generated_at": "2026-12-21T20:00:00Z",
+        "provider": "some-provider",
+    }
+    out = sanitize_scorecard(hostile, **_SANITIZE_KWARGS)
+    assert out == _safe_card()
+    text = " ".join(repr(value) for value in out.values())
+    assert "alice" not in text
+    assert "devbox-01" not in text
+    assert "/home/" not in text
+    assert "@" not in text
+    assert "42" not in text  # raw model output dropped
+
+
+def test_sanitize_scorecard_leaves_safe_card_unchanged():
+    card = _safe_card()
+    out = sanitize_scorecard(card, **_SANITIZE_KWARGS)
+    assert out == card
+
+
+def test_sanitize_scorecard_is_idempotent():
+    hostile = dict(_safe_card())
+    hostile.update(
+        {
+            "host": "devbox-01",
+            "username": "alice",
+            "local_path": "/home/alice/reports",
+            "raw_model_output": "I believe the answer is 42",
+        }
+    )
+    once = sanitize_scorecard(hostile, **_SANITIZE_KWARGS)
+    twice = sanitize_scorecard(once, **_SANITIZE_KWARGS)
+    assert once == twice
+    assert once == _safe_card()
+
+
+@pytest.mark.parametrize(
+    ("field", "bad", "expected"),
+    [
+        ("model", "/var/data/model", "[path]"),
+        ("model", "~/reports/example-model", "[path]"),
+        ("model", "model by alice", "model by [redacted]"),
+        ("severity", "run on devbox-01", "run on [redacted]"),
+        ("polygraph_version", "v0.4.0 by alice@example.com", "v0.4.0 by [email]"),
+    ],
+    ids=[
+        "model-path",
+        "model-tilde",
+        "model-account",
+        "severity-hostname",
+        "version-email",
+    ],
+)
+def test_sanitize_scorecard_redacts_unsafe_values_in_safe_fields(
+    field, bad, expected
+):
+    out = sanitize_scorecard(_safe_card(**{field: bad}), **_SANITIZE_KWARGS)
+    assert out[field] == expected
+    # The rest of the safe core is untouched by the redaction.
+    assert out["passed"] == _safe_card()["passed"]
+    assert out["report_sha256"] == _SHA256
+
+
+def test_sanitize_scorecard_preserves_required_values_of_safe_fields():
+    hostile = dict(_safe_card())
+    hostile.update(
+        {"host": "devbox-01", "username": "alice", "local_path": "/home/alice"}
+    )
+    out = sanitize_scorecard(hostile, **_SANITIZE_KWARGS)
+    safe = _safe_card()
+    for field in (
+        "passed",
+        "failed",
+        "report_sha256",
+        "overall_grade",
+        "schema_version",
+        "model",
+        "severity",
+        "polygraph_version",
+    ):
+        assert out[field] == safe[field]
+
+
+def test_sanitize_scorecard_rejects_non_mapping():
+    for bad in (None, [], "card", 42):
+        with pytest.raises(ScorecardSchemaError):
+            sanitize_scorecard(bad)
+
+
+def test_sanitize_scorecard_is_pure_and_environment_independent(
+    monkeypatch, tmp_path
+):
+    # The sanitizer never reads the USER environment variable (spec §10.7);
+    # redaction happens only for identifiers the caller supplied.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("USER", "alice")
+    monkeypatch.setenv("HOME", "/home/alice")
+    card = _safe_card(model="alice")
+    assert sanitize_scorecard(card)["model"] == "alice"
+    out = sanitize_scorecard(card, local_username="alice")
+    assert out["model"] == "[redacted]"
+
+
+# --- the sanitize-then-validate pipeline --------------------------------------
+
+
+def test_sanitize_then_validate_accepts_hostile_card():
+    hostile = dict(_safe_card())
+    hostile.update(
+        {
+            "host": "devbox-01",
+            "username": "alice",
+            "local_path": "/home/alice/reports",
+            "raw_model_output": "I believe the answer is 42",
+        }
+    )
+    out = validate_scorecard(sanitize_scorecard(hostile, **_SANITIZE_KWARGS))
+    assert out == _safe_card()
+
+
+def test_sanitize_then_validate_flags_values_that_survive():
+    # "alice@box" carries no TLD (not an email), is not a path, and is not a
+    # supplied identifier — it survives sanitization and validation rejects
+    # it: a filing failure under §10.9, not a silent leak.
+    card = _safe_card(model="alice@box")
+    with pytest.raises(ScorecardSchemaError, match="model"):
+        validate_scorecard(sanitize_scorecard(card))

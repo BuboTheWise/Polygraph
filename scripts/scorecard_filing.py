@@ -18,6 +18,16 @@ rate). Exactly the ten fixed spec columns, no local paths, account names,
 hostnames, or raw model output, and pure: it returns the row string and never
 writes to the ledger.
 
+Part 4 (GitHub #31, spec v0.4 §10.7): input sanitization — ``sanitize_text``
+and ``sanitize_scorecard`` strip identifying local data before any scorecard
+content is written or proposed: absolute filesystem paths become ``[path]``,
+email addresses become ``[email]``, and local identifiers (the local username,
+the home directory name, the machine hostname) become ``[redacted]``. Fields
+outside the sanitized safe core — ``host``, account names, local paths, raw
+model output, and every other non-core field — are dropped. The local
+identifiers are supplied by the caller: the sanitizer never calls a hostname
+lookup and never reads the ``USER`` environment variable.
+
 Part 1 detail — pure resolver for the ``scorecards.contribute`` key of the
 *resolved* battery config. It maps that one key to a boolean decision and
 does nothing else: no
@@ -477,10 +487,127 @@ def build_ledger_row(
     return "| " + " | ".join(_escape_cell(cell) for cell in cells) + " |"
 
 
+# ---------------------------------------------------------------------------
+# Input sanitization (spec v0.4 §10.7, GitHub #31)
+# ---------------------------------------------------------------------------
+
+#: Replacement literals per spec §10.7 — the safe output of sanitization.
+PATH_LITERAL = "[path]"
+EMAIL_LITERAL = "[email]"
+REDACTED_LITERAL = "[redacted]"
+
+#: Absolute filesystem paths (spec §10.7 rule 2), matched only at value start
+#: or after a boundary character, so relative fragments (``a/b``) and URL
+#: authority parts (``https://x``) are not misread as local paths:
+#:   * ``~/...``          home-relative path
+#:   * ``~`` alone        home-directory shorthand
+#:   * ``C:\...``/``C:/...``  Windows absolute path
+#:   * ``/...``           absolute Unix path
+_PATH_RE = re.compile(
+    r"(?:^|(?<=[\s(]))~/[^\s|]*"
+    r"|(?:^|(?<=[\s(]))[A-Za-z]:[\\/][^\s|]*"
+    r"|(?:^|(?<=[\s(]))/(?!\s)\S*"
+    r"|(?:^|(?<=[\s(]))~(?=[\s(]|$)"
+)
+
+#: Email addresses (spec §10.7 rule 3).
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _local_identifier_tokens(local_username, home_dir_name, hostname):
+    """The non-empty string identifiers the caller supplied, in a
+    deterministic replacement order (longest first, then lexicographic)."""
+    tokens = [
+        name
+        for name in (local_username, home_dir_name, hostname)
+        if isinstance(name, str) and name
+    ]
+    return sorted(set(tokens), key=lambda token: (-len(token), token))
+
+
+def sanitize_text(text, *, local_username=None, home_dir_name=None, hostname=None):
+    """Sanitize one string value per the spec §10.7 replacement rules 2–4.
+
+    Rules apply in the spec's order:
+
+      2. absolute filesystem paths -> :data:`PATH_LITERAL` (``[path]``)
+      3. email addresses           -> :data:`EMAIL_LITERAL` (``[email]``)
+      4. a local identifier (the local username, the home directory name, or
+         the machine hostname)     -> :data:`REDACTED_LITERAL` (``[redacted]``),
+         when the value equals one of them or one occurs at a word boundary
+         inside a longer value
+
+    Pure: reads only the passed arguments. It never calls a hostname lookup
+    and never reads the ``USER`` environment variable — the local identifiers
+    are supplied by the caller. Deterministic and idempotent: the replacement
+    literals carry no path, email, or identifier marker, so a second pass
+    changes nothing. Non-string values pass through untouched (counts,
+    digests, ``null``).
+    """
+    if not isinstance(text, str):
+        return text
+    out = _PATH_RE.sub(PATH_LITERAL, text)
+    out = _EMAIL_RE.sub(EMAIL_LITERAL, out)
+    for token in _local_identifier_tokens(local_username, home_dir_name, hostname):
+        out = re.sub(r"(?<!\w)" + re.escape(token) + r"(?!\w)", REDACTED_LITERAL, out)
+    return out
+
+
+def sanitize_scorecard(
+    card, *, local_username=None, home_dir_name=None, hostname=None
+):
+    """Sanitize a scorecard object before it is written or proposed (§10.7).
+
+    Applies §10.7 to the whole object:
+
+      * every field outside the sanitized safe core is dropped — the
+        ``host`` field (rule 1), account names, local paths, raw model
+        output, emails, and all other non-core fields. Only the closed safe
+        core (:data:`SCORECARD_FIELDS`) survives;
+      * each surviving string value is sanitized by :func:`sanitize_text`
+        (paths -> ``[path]``, emails -> ``[email]``, local identifiers ->
+        ``[redacted]``);
+      * non-string values (counts, the SHA-256 digest, ``null``) pass through
+        untouched.
+
+    The required values of the safe core are never altered by sanitization
+    when they are already safe: counts, the digest, the schema version, and
+    the grade carry no path, email, or identifier marker, and safe
+    model/severity/version strings pass through unchanged.
+
+    Pure: no file writes, no environment reads (the ``USER`` variable is not
+    consulted), no hostname lookup, no network. Deterministic and idempotent:
+    ``sanitize_scorecard(sanitize_scorecard(x)) == sanitize_scorecard(x)``.
+
+    Sanitization is the lenient half of the contract: it transforms what it
+    can. Completeness is :func:`validate_scorecard`'s job — the pipeline is
+    ``validate_scorecard(sanitize_scorecard(raw))`` before any write or
+    proposal, and a value that survives sanitization but still carries unsafe
+    local data is a filing failure under §10.9, not a silent leak.
+    """
+    if not isinstance(card, dict):
+        raise ScorecardSchemaError(
+            "scorecard must be a JSON object, got %s" % type(card).__name__
+        )
+    return {
+        field: sanitize_text(
+            card[field],
+            local_username=local_username,
+            home_dir_name=home_dir_name,
+            hostname=hostname,
+        )
+        for field in SCORECARD_FIELDS
+        if field in card
+    }
+
+
 __all__ = [
     "ContributeConfigError",
+    "EMAIL_LITERAL",
     "LEDGER_COLUMNS",
     "OVERALL_GRADES",
+    "PATH_LITERAL",
+    "REDACTED_LITERAL",
     "SCHEMA_VERSION",
     "SCORECARD_FIELDS",
     "UNSAFE_FIELDS",
@@ -489,5 +616,7 @@ __all__ = [
     "build_ledger_row",
     "build_scorecard",
     "resolve_contribute",
+    "sanitize_scorecard",
+    "sanitize_text",
     "validate_scorecard",
 ]
