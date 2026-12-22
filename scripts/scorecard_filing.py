@@ -47,6 +47,17 @@ with no local paths, account names, hostnames, or raw model output, and a
 final §10.7 sanitization pass over both strings. Pure: it returns the
 strings and never opens the pull request.
 
+Part 7 (GitHub #36, spec v0.4 §10.9): filing-failure resilience —
+``file_scorecard`` runs the whole filing attempt (validation, the §10.8
+duplicate check, the row build and append, the proposal build, and the
+caller's remote step injected as ``propose``) and converts any filing
+failure into a ``FilingOutcome`` with a sanitized diagnostic: a failure
+never raises, never changes the battery exit code or overall_grade,
+never leaves a partial scorecard (the ledger comes back byte-identical
+and the caller's local scorecard stays on disk), and a later retry
+deduplicates by report hash. A failed proposal is not a battery failure;
+the operator retries from the preserved local scorecard.
+
 Part 1 detail — pure resolver for the ``scorecards.contribute`` key of the
 *resolved* battery config. It maps that one key to a boolean decision and
 does nothing else: no
@@ -82,7 +93,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 
 _CONFIG_SECTION = "scorecards"
 _CONFIG_KEY = "contribute"
@@ -874,6 +885,209 @@ def build_scorecard_proposal(card: Any, *, date_utc: str) -> ScorecardProposal:
     return ScorecardProposal(sanitize_text(title), sanitize_text(body))
 
 
+# =============================================================================
+# Part 7 (GitHub #36, spec v0.4 §10.9): filing-failure resilience
+# =============================================================================
+
+#: §10.9: the filing attempt failed — the failure is reported as a
+#: sanitized diagnostic on the outcome, never as an exception, and never
+#: as a battery failure (the exit code and overall_grade are driven by
+#: the report, not the filing).
+FILING_FAILED = "failed"
+
+#: The complete set of filing outcomes: Part 5's local actions plus the
+#: §10.9 failure state added in Part 7.
+FILING_ACTIONS = (
+    FILING_APPENDED,
+    FILING_SKIPPED_DUPLICATE,
+    FILING_NOT_CONTRIBUTING,
+    FILING_FAILED,
+)
+
+
+class FilingFailureError(Exception):
+    """The proposal step could not complete (spec §10.9).
+
+    The caller raises this from its ``propose`` step to report a filing
+    failure: no network, no git remote, missing git or GitHub auth, a
+    rejected push, or a failed PR creation. It is the canonical type, but
+    any exception from the ``propose`` step is a filing failure under
+    §10.9 — :func:`file_scorecard` catches them all and converts each to
+    a sanitized diagnostic without changing the battery exit code.
+    """
+
+
+@dataclass(frozen=True)
+class FilingOutcome:
+    """Outcome of one filing attempt, resilient to failure (spec §10.9).
+
+    action      -- one of :data:`FILING_ACTIONS`
+    ledger_text -- the ledger text for the caller to persist:
+                   byte-identical to the input on a failure (a failed
+                   filing never leaves a partial scorecard) or the
+                   extended ledger when a row was appended
+    row         -- the appended row; ``None`` on a failure, a duplicate
+                   skip, or contribution off
+    proposal    -- the sanitized pull-request title/body for the caller
+                   to propose; ``None`` when nothing was filed or the
+                   attempt failed (the attempt is terminal — no fallback
+                   direct push, no alternative filing path)
+    diagnostic  -- the sanitized failure reason (spec §10.7: no
+                   hostnames, paths, usernames, or emails); ``None`` when
+                   the attempt did not fail. The caller prints it to
+                   stderr and leaves the battery exit code and
+                   overall_grade untouched.
+    """
+
+    action: str
+    ledger_text: str
+    row: str | None
+    proposal: ScorecardProposal | None
+    diagnostic: str | None
+
+
+def _filing_diagnostic(
+    exc: Exception,
+    *,
+    local_username: str | None,
+    home_dir_name: str | None,
+    hostname: str | None,
+) -> str:
+    """A sanitized diagnostic for one filing failure (spec §10.9/§10.7).
+
+    Carries the exception type and, when present, its message — sanitized
+    per §10.7 (paths and emails, and the caller-supplied local
+    identifiers, replaced with the spec literals) so the diagnostic is
+    safe for stderr and for public text. Deterministic: the same failure
+    renders the same diagnostic.
+    """
+    message = str(exc)
+    if message:
+        detail = " (%s): %s" % (type(exc).__name__, message)
+    else:
+        detail = " (%s)" % type(exc).__name__
+    return sanitize_text(
+        "scorecard filing failed" + detail,
+        local_username=local_username,
+        home_dir_name=home_dir_name,
+        hostname=hostname,
+    )
+
+
+def file_scorecard(
+    ledger_text: str,
+    card: Any,
+    *,
+    contribute: bool,
+    date_utc: str,
+    propose: Callable[[], object] | None = None,
+    provider: str | None = None,
+    profile: str | None = None,
+    error_rate: int | float | None = None,
+    local_username: str | None = None,
+    home_dir_name: str | None = None,
+    hostname: str | None = None,
+) -> FilingOutcome:
+    """File one scorecard with filing-failure resilience (spec v0.4 §10.9).
+
+    The §10.9 boundary: runs the whole filing attempt — card validation,
+    the §10.8 duplicate check, the ledger row build and append, the §10.3
+    proposal build, and the caller's remote step — and converts any
+    filing failure into a :class:`FilingOutcome` with
+    ``action == FILING_FAILED`` and a sanitized ``diagnostic``:
+
+    * a filing failure never raises and never changes the battery exit
+      code or overall_grade — the caller prints ``diagnostic`` to stderr
+      and moves on; a failed proposal is not a battery failure (spec
+      §10.9, last rule);
+    * the diagnostic is sanitized per §10.7 — the caller passes its own
+      local identifiers (``local_username``, ``home_dir_name``,
+      ``hostname``) and they, like paths and emails, come out as the spec
+      literals;
+    * a failure never leaves a partial scorecard: ``ledger_text`` comes
+      back byte-identical, and this module never writes, deletes, or
+      rewrites the caller's local scorecard or report files — they stay
+      on disk for a later retry;
+    * a later retry from the preserved local scorecard files exactly one
+      row (§10.8 deduplicates by report hash): a filing that already
+      landed is skipped, a filing that failed is appended once;
+    * no fallback direct push to the default branch and no kanban card
+      as an alternative filing path — a failed attempt is terminal; the
+      operator retries the proposal later.
+
+    ``propose`` is the caller's remote step (branch, commit, push, PR
+    creation): the module never contacts a remote itself, so the step is
+    injected as a callable. Any exception it raises —
+    :class:`FilingFailureError` or otherwise (no network, missing auth,
+    rejected push, PR creation failure, even a non-callable ``propose``)
+    — is a filing failure under §10.9 and is caught and sanitized here;
+    cancellation (``BaseException``) passes through untouched.
+    ``propose=None`` runs the local filing only. ``ledger_text`` is the
+    caller's ledger (e.g. ``docs/SCORECARDS.md``); the caller persists
+    ``outcome.ledger_text`` itself.
+
+    ``contribute`` is the caller's resolved toggle decision (§10.4): when
+    off, the outcome is ``FILING_NOT_CONTRIBUTING`` with the ledger
+    unchanged and no ``propose`` call — the local scorecard is still the
+    caller's, written before any filing and always kept.
+
+    Strict callers who want validation errors to raise can use
+    :func:`file_ledger_row` and :func:`build_scorecard_proposal`
+    directly; this boundary is the §10.9 "a failure is a diagnostic, not
+    an exception" surface.
+    """
+    if not contribute:
+        return FilingOutcome(
+            action=FILING_NOT_CONTRIBUTING,
+            ledger_text=ledger_text,
+            row=None,
+            proposal=None,
+            diagnostic=None,
+        )
+
+    try:
+        validated = validate_scorecard(card)
+        if is_report_filed(ledger_text, validated):
+            return FilingOutcome(
+                action=FILING_SKIPPED_DUPLICATE,
+                ledger_text=ledger_text,
+                row=None,
+                proposal=None,
+                diagnostic=None,
+            )
+        row = build_ledger_row(
+            validated,
+            date_utc=date_utc,
+            provider=provider,
+            profile=profile,
+            error_rate=error_rate,
+        )
+        filed_ledger = append_ledger_row(ledger_text, row)
+        proposal = build_scorecard_proposal(validated, date_utc=date_utc)
+        if propose is not None:
+            propose()
+        return FilingOutcome(
+            action=FILING_APPENDED,
+            ledger_text=filed_ledger,
+            row=row,
+            proposal=proposal,
+            diagnostic=None,
+        )
+    except Exception as exc:  # §10.9: any filing failure, known or not
+        return FilingOutcome(
+            action=FILING_FAILED,
+            ledger_text=ledger_text,  # unchanged — no partial scorecard
+            row=None,
+            proposal=None,
+            diagnostic=_filing_diagnostic(
+                exc,
+                local_username=local_username,
+                home_dir_name=home_dir_name,
+                hostname=hostname,
+            ),
+        )
+
+
 __all__ = [
     "ContributeConfigError",
     "EMAIL_LITERAL",
@@ -881,6 +1095,7 @@ __all__ = [
     "FILING_APPENDED",
     "FILING_NOT_CONTRIBUTING",
     "FILING_SKIPPED_DUPLICATE",
+    "FILING_FAILED",
     "LEDGER_COLUMNS",
     "OVERALL_GRADES",
     "PATH_LITERAL",
@@ -889,6 +1104,8 @@ __all__ = [
     "SCORECARD_FIELDS",
     "UNSAFE_FIELDS",
     "FilingResult",
+    "FilingFailureError",
+    "FilingOutcome",
     "LedgerAppendError",
     "LedgerRowError",
     "ScorecardProposal",
@@ -898,6 +1115,7 @@ __all__ = [
     "build_scorecard",
     "build_scorecard_proposal",
     "file_ledger_row",
+    "file_scorecard",
     "is_report_filed",
     "resolve_contribute",
     "sanitize_scorecard",

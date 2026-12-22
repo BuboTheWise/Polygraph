@@ -1216,3 +1216,290 @@ def test_proposal_writes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _proposal()
     assert list(tmp_path.iterdir()) == []
+
+
+# =============================================================================
+# Filing-failure resilience (spec v0.4 §10.9, GitHub #36)
+# =============================================================================
+
+from scripts.scorecard_filing import (
+    FILING_FAILED,
+    FilingFailureError,
+    FilingOutcome,
+    file_scorecard,
+)
+
+
+def _filing(**overrides):
+    kwargs = dict(contribute=True, date_utc="2026-12-21")
+    kwargs.update(overrides)
+    return file_scorecard(
+        kwargs.pop("ledger", _ledger(_HISTORICAL_ROW)),
+        kwargs.pop("card", _safe_card()),
+        **kwargs,
+    )
+
+
+# --- the required failure-injection test -------------------------------------
+
+def test_injected_filing_failure_is_reported_not_raised():
+    # GitHub #36 required test: a simulated filing failure. The failure is
+    # a FilingOutcome with a diagnostic — never an exception — so the
+    # battery exit code (driven by the report) is untouched.
+    def propose():
+        raise FilingFailureError("push rejected: pre-receive hook failed")
+
+    outcome = _filing(propose=propose)
+    assert isinstance(outcome, FilingOutcome)
+    assert outcome.action == FILING_FAILED
+    assert outcome.diagnostic is not None
+    assert outcome.diagnostic.startswith("scorecard filing failed")
+    assert "FilingFailureError" in outcome.diagnostic
+    assert "push rejected" in outcome.diagnostic
+
+
+def test_generic_exceptions_from_the_propose_step_are_filing_failures():
+    # §10.9 lists runtime failure modes (no network, missing auth, ...);
+    # the boundary is not a whitelist of exception types.
+    def propose():
+        raise ZeroDivisionError("no network: route to remote lost")
+
+    outcome = _filing(propose=propose)
+    assert outcome.action == FILING_FAILED
+    assert "ZeroDivisionError" in outcome.diagnostic
+    assert "no network" in outcome.diagnostic
+
+
+def test_non_callable_propose_is_a_filing_failure():
+    outcome = _filing(propose="gh pr create")
+    assert outcome.action == FILING_FAILED
+    assert "TypeError" in outcome.diagnostic
+
+
+# --- the diagnostic is sanitized (spec §10.7) ---------------------------------
+
+def test_failure_diagnostic_is_sanitized():
+    # A failure reason carrying a path, an email, and a hostname must come
+    # out as the spec literals — the diagnostic is safe public text.
+    def propose():
+        raise FilingFailureError(
+            "push rejected at /home/user/reports for alice@example.com on some-box"
+        )
+
+    outcome = _filing(propose=propose, hostname="some-box")
+    d = outcome.diagnostic
+    assert "/home/user" not in d
+    assert "alice@example.com" not in d
+    assert "some-box" not in d
+    assert "[path]" in d
+    assert "[email]" in d
+    assert "[redacted]" in d
+
+
+def test_failure_diagnostic_redacts_caller_supplied_identifiers():
+    def propose():
+        raise FilingFailureError("PR creation failed for user on box-name")
+
+    outcome = _filing(
+        propose=propose,
+        local_username="user",
+        home_dir_name="user",
+        hostname="box-name",
+    )
+    d = outcome.diagnostic
+    assert "user" not in d
+    assert "box-name" not in d
+    assert "[redacted]" in d
+
+
+def test_failure_diagnostic_is_deterministic():
+    def propose():
+        raise FilingFailureError("no network")
+
+    a = _filing(propose=propose)
+    b = _filing(propose=propose)
+    assert a.diagnostic == b.diagnostic
+
+
+def test_failure_diagnostic_covers_messageless_failures():
+    def propose():
+        raise FilingFailureError()
+
+    outcome = _filing(propose=propose)
+    assert outcome.diagnostic == "scorecard filing failed (FilingFailureError)"
+
+
+# --- no partial scorecard (spec §10.9) ----------------------------------------
+
+def test_failure_leaves_the_ledger_byte_identical():
+    # A failed filing never leaves a partial one: the ledger comes back
+    # unchanged and nothing half-baked is reported as the result.
+    ledger = _ledger(_HISTORICAL_ROW)
+
+    def propose():
+        raise FilingFailureError("push rejected")
+
+    outcome = _filing(ledger=ledger, propose=propose)
+    assert outcome.ledger_text == ledger
+    assert outcome.row is None
+    assert outcome.proposal is None
+
+
+def test_failure_keeps_the_local_scorecard_on_disk(tmp_path):
+    # Spec §10.9: the local scorecard is written before any network or git
+    # operation and stays on disk; a filing failure must not delete or
+    # rewrite it — the operator retries from it later.
+    scorecard_path = tmp_path / "scorecard.json"
+    scorecard_path.write_text('{"model": "example-model-9b"}\n')
+    before = scorecard_path.read_bytes()
+
+    def propose():
+        raise FilingFailureError("PR creation failed: 422")
+
+    outcome = _filing(propose=propose)
+    assert outcome.action == FILING_FAILED
+    assert scorecard_path.read_bytes() == before  # not deleted, not rewritten
+
+
+def test_failure_after_local_steps_reports_nothing_half_baked():
+    # The row and proposal were built locally and then the remote step
+    # failed: the outcome must not surface them — no partial filing.
+    calls = []
+
+    def propose():
+        calls.append(1)
+        raise FilingFailureError("push rejected")
+
+    outcome = _filing(propose=propose)
+    assert calls == [1]  # the remote step was actually attempted
+    assert outcome.action == FILING_FAILED
+    assert outcome.row is None
+    assert outcome.proposal is None
+    assert outcome.ledger_text == _ledger(_HISTORICAL_ROW)
+
+
+def test_file_scorecard_writes_nothing(tmp_path, monkeypatch):
+    # The module is pure: even a failing filing leaves no files behind —
+    # the caller's local scorecard and ledger are the caller's to keep.
+    monkeypatch.chdir(tmp_path)
+
+    def propose():
+        raise FilingFailureError("no network")
+
+    outcome = _filing(propose=propose)
+    assert outcome.action == FILING_FAILED
+    assert list(tmp_path.iterdir()) == []
+
+
+# --- retry without duplicate rows (§10.8 + §10.9) ------------------------------
+
+def test_retry_after_a_failed_filing_appends_exactly_one_row():
+    # The failed attempt persisted nothing, so the retry from the
+    # preserved local scorecard files one row — not zero, not two.
+    ledger = _ledger(_HISTORICAL_ROW)
+
+    def flaky():
+        raise FilingFailureError("no network")
+
+    first = _filing(ledger=ledger, propose=flaky)
+    assert first.action == FILING_FAILED
+    assert first.ledger_text == ledger  # nothing persisted by the failure
+
+    retry = _filing(ledger=first.ledger_text)
+    assert retry.action == FILING_APPENDED
+    assert retry.row is not None
+    assert retry.ledger_text.splitlines()[-1] == retry.row
+    assert len(retry.ledger_text.splitlines()) == len(ledger.splitlines()) + 1
+
+
+def test_retry_after_a_landed_filing_is_a_duplicate_skip():
+    # The success persisted the row, so the same card again is a §10.8
+    # skip — no second row for the same report hash.
+    ledger = _ledger(_HISTORICAL_ROW)
+    first = _filing(ledger=ledger)
+    assert first.action == FILING_APPENDED
+
+    again = _filing(ledger=first.ledger_text)
+    assert again.action == FILING_SKIPPED_DUPLICATE
+    assert again.ledger_text == first.ledger_text
+    assert again.row is None
+
+
+# --- validation/sanitize failures are filing failures -------------------------
+
+def test_validation_failure_is_a_filing_failure():
+    # Spec §10.9: a sanitize failure (the sanitizer can't produce a row
+    # that passes the checks) is a filing failure — diagnostic, not
+    # exception, and the exit code stays the report's.
+    outcome = _filing(card=_safe_card(host="some-box"))
+    assert outcome.action == FILING_FAILED
+    assert "ScorecardSchemaError" in outcome.diagnostic
+    assert "unsafe" in outcome.diagnostic
+    assert outcome.ledger_text == _ledger(_HISTORICAL_ROW)
+
+
+def test_append_error_is_a_filing_failure():
+    # No table to append under (spec §10.9: a filing failure, not a
+    # silent guess) — the boundary reports it, it does not raise.
+    outcome = _filing(ledger="no table here\n")
+    assert outcome.action == FILING_FAILED
+    assert "LedgerAppendError" in outcome.diagnostic
+
+
+def test_invalid_date_is_a_filing_failure():
+    outcome = _filing(date_utc="2026/12/21")
+    assert outcome.action == FILING_FAILED
+    assert "LedgerRowError" in outcome.diagnostic
+
+
+# --- contribution off is not a failure ----------------------------------------
+
+def test_contribution_off_is_not_a_failure():
+    # §10.4: contribution off is a normal, non-failure outcome; the
+    # propose step is never run and there is no diagnostic.
+    calls = []
+    outcome = _filing(contribute=False, propose=lambda: calls.append(1))
+    assert outcome.action == FILING_NOT_CONTRIBUTING
+    assert outcome.diagnostic is None
+    assert calls == []
+
+
+# --- success path ---------------------------------------------------------------
+
+def test_success_carries_the_sanitized_proposal():
+    outcome = _filing()
+    assert outcome.action == FILING_APPENDED
+    assert outcome.row is not None
+    assert outcome.proposal is not None
+    assert outcome.proposal.title.startswith(
+        "scorecard: example-model-9b standard 2026-12-21 "
+    )
+    assert outcome.diagnostic is None
+
+
+def test_propose_is_called_exactly_once_on_success():
+    calls = []
+    _filing(propose=lambda: calls.append(1))
+    assert calls == [1]
+
+
+# --- the boundary contract ------------------------------------------------------
+
+def test_keyboard_interrupt_is_not_a_filing_failure():
+    # Cancellation is not a filing failure under §10.9: BaseException
+    # passes the boundary through — only Exception is converted.
+    def propose():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _filing(propose=propose)
+
+
+def test_filing_failed_is_a_known_filing_action():
+    assert FILING_FAILED in FILING_ACTIONS
+    assert set(FILING_ACTIONS) == {
+        FILING_APPENDED,
+        FILING_SKIPPED_DUPLICATE,
+        FILING_NOT_CONTRIBUTING,
+        FILING_FAILED,
+    }
