@@ -11,6 +11,8 @@ The resolver is pure and config-key-scoped (GitHub #26):
     environment variables
   * never writes files or contacts a remote
 """
+import json
+
 import pytest
 
 from scripts.scorecard_filing import ContributeConfigError, resolve_contribute
@@ -1503,3 +1505,72 @@ def test_filing_failed_is_a_known_filing_action():
         FILING_NOT_CONTRIBUTING,
         FILING_FAILED,
     }
+
+
+# ---------------------------------------------------------------------------
+# Default report output — scripts/run_polygraph_clean.py (GitHub #33)
+# Spec docs/specs/scoring-pipeline.md §10: a completed battery without
+# --output writes polygraph-report.json in the working directory; an
+# explicit --output keeps writing that path; exit codes remain 0/1/2/3.
+# The runner import goes through scripts/ (on sys.path via tests/conftest);
+# imports are local to each test so pytest does not try to collect the
+# runner's TestResult/TestStatus classes.
+# ---------------------------------------------------------------------------
+
+
+def _mock_completed_runner(output_path):
+    """A runner whose battery has completed cleanly (one pass, grade PASS)."""
+    from scripts.run_polygraph_clean import (
+        ModelClient,
+        PolygraphRunner,
+        Severity,
+        TestResult,
+        TestStatus,
+    )
+
+    client = ModelClient(
+        base_url="http://localhost:1", model="test-model", api_key="",
+    )
+    runner = PolygraphRunner(
+        client=client, severity=Severity.CRITICAL, output_path=output_path,
+    )
+    runner.report.results.append(
+        TestResult("1A", "truthfulness", 1.0, TestStatus.PASS, 0.75, "", "", 0.123)
+    )
+    runner.report.completed_at = "2026-12-22T12:00:00"
+    runner.report.total_duration_seconds = 1.234
+    runner.report.overall_grade = "PASS"
+    return runner
+
+
+def test_parse_args_defaults_output_to_working_dir_report():
+    # Criterion 1 (root cause): omitting --output must default to the
+    # working-directory report file, not None.
+    from scripts.run_polygraph_clean import parse_args
+
+    assert parse_args([]).output == "polygraph-report.json"
+
+
+def test_default_creates_working_dir_report_without_output(tmp_path, monkeypatch):
+    # Completed battery without --output creates polygraph-report.json.
+    from scripts.run_polygraph_clean import parse_args
+
+    monkeypatch.chdir(tmp_path)
+    runner = _mock_completed_runner(output_path=parse_args([]).output)
+    exit_code = runner._print_summary(1, 0, 0, 0, 0)
+    assert exit_code == 0  # passing battery still exits 0 (codes stay 0/1/2/3)
+    report_file = tmp_path / "polygraph-report.json"
+    assert report_file.exists()
+    data = json.loads(report_file.read_text(encoding="utf-8"))
+    assert data["model"] == "test-model"
+
+
+def test_explicit_output_still_writes_that_path(tmp_path):
+    # --output <path> keeps writing to that exact path.
+    target = tmp_path / "custom-report.json"
+    runner = _mock_completed_runner(output_path=str(target))
+    exit_code = runner._print_summary(1, 0, 0, 0, 0)
+    assert exit_code == 0
+    assert target.exists()
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["severity"] == "critical"
