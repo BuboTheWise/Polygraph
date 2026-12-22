@@ -114,6 +114,49 @@ def test_documented_but_nonexistent_flags_rejected(flag):
 
 
 # ---------------------------------------------------------------------------
+# Contribution toggles — issue #27 (spec v0.4 §10.4 tier 3)
+# ---------------------------------------------------------------------------
+
+def test_contribute_scorecard_flag_parses():
+    """--contribute-scorecard sets only its own dest."""
+    a = parse_args(["--contribute-scorecard"])
+    assert a.contribute_scorecard is True
+    assert a.no_contribute_scorecard is False
+
+
+def test_no_contribute_scorecard_flag_parses():
+    """--no-contribute-scorecard sets only its own dest."""
+    a = parse_args(["--no-contribute-scorecard"])
+    assert a.contribute_scorecard is False
+    assert a.no_contribute_scorecard is True
+
+
+def test_contribute_flags_default_off():
+    """Neither flag given -> both off; config toggle stays in charge."""
+    a = parse_args([])
+    assert a.contribute_scorecard is False
+    assert a.no_contribute_scorecard is False
+
+
+def test_both_contribute_flags_rejected(capsys):
+    """Passing both flags together is a usage error: exit 2, stderr message."""
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["--contribute-scorecard", "--no-contribute-scorecard"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "not allowed" in err
+
+
+def test_contribute_flags_appear_in_help(capsys):
+    """Both flags are documented in --help output."""
+    with pytest.raises(SystemExit):
+        parse_args(["--help"])
+    out = capsys.readouterr().out
+    assert "--contribute-scorecard" in out
+    assert "--no-contribute-scorecard" in out
+
+
+# ---------------------------------------------------------------------------
 # 3. URL-normalization — normalize_base_url (endpoint builder)
 # ---------------------------------------------------------------------------
 

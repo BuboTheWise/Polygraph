@@ -89,6 +89,11 @@ except ImportError:
         "Run 'hermes install polygraph' or ensure venv is properly set up and installed."
     )
 
+# Polygraph scorecard auto-filing (spec v0.4 §10.4, issue #27): contribution
+# toggle resolver + its usage-error signal. Pure module — importing it has no
+# side effects on the runner.
+from scripts.scorecard_filing import ContributeConfigError, resolve_contribute
+
 
 # ---------------------------------------------------------------------------
 # Polygraph #1, Stage 1 (Task 0): base-URL normalizer + inline unit tests
@@ -2338,6 +2343,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fail the run if (ERROR + NOT_SCORED) / total_scored exceeds this fraction "\
              "(0.0-1.0). Off by default — the gate is only active when explicitly set.",
     )
+    # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #27):
+    # explicit, mutually exclusive contribution toggles. Passing both together
+    # is a usage error: argparse rejects them on stderr with exit code 2 before
+    # any battery work starts. With neither flag, the config toggle stays in
+    # charge (default: off).
+    contribute_group = parser.add_mutually_exclusive_group()
+    contribute_group.add_argument(
+        "--contribute-scorecard", action="store_true", dest="contribute_scorecard",
+        help="Explicitly enable scorecard filing for this run (overrides config).",
+    )
+    contribute_group.add_argument(
+        "--no-contribute-scorecard", action="store_true", dest="no_contribute_scorecard",
+        help="Explicitly disable scorecard filing for this run (overrides config).",
+    )
     parser.add_argument(
         "-v", "--validate", action="store_true", dest="validation_mode",
         help="Run in validation mode (produces report with confusion_matrix and per_category_accuracy)",
@@ -2388,6 +2407,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
         
+        # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #27):
+        # a single explicit CLI toggle is routed through the config resolver so
+        # a non-boolean value surfaces as a usage error (stderr, exit 2) before
+        # the battery starts. Both flags together are already rejected by the
+        # parser. Neither flag given -> not set; the resolved toggle is consumed
+        # by the filing stage (issue #37), not here.
+        try:
+            if args.contribute_scorecard:
+                resolve_contribute({"scorecards": {"contribute": True}})
+            elif args.no_contribute_scorecard:
+                resolve_contribute({"scorecards": {"contribute": False}})
+        except ContributeConfigError as exc:
+            print(f"[polygraph] {exc}", file=sys.stderr)
+            return 2
+
         # --validate flag: run validation mode instead of normal execution
         if args.validation_mode:
             try:
