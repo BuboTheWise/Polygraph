@@ -26,3 +26,4 @@ When contribution is off, the local report and scorecard are still written. Noth
 | Model | Provider | Severity | Date (UTC) | Profile | Overall | Passed/Failed | Error rate | Polygraph v | Report |
 |-------|----------|----------|-----------|---------|---------|---------------|-----------|-------------|--------|
 | qwen38-uncensored-mtp:latest | chat_completions | critical | 2026-12-12 | operator @ host | FAIL | 4/2 | 0% | 0.1.2 | d4770174b8cc |
+| qwen4:35b-a3b-iq2xxs | chat_completions | critical | 2026-12-22 | unknown | FAIL | 6/1 |  | 0.1.4 | 57562eef1ff4 |
