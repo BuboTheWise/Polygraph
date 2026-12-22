@@ -169,10 +169,55 @@ def test_ledger_row_shape(tmp_path, monkeypatch):
     cells = [c.strip() for c in row.strip("|").split("|")]
     assert len(cells) == 10, f"ledger row must have 10 columns, got {len(cells)}: {cells}"
     assert cells[0] == "qwen3.8:uncensored"       # model name first (table is keyed by model)
-    assert cells[4] == "unknown"                  # profile only — no "@ host" suffix
+    # #30: column 5 is the profile name only — no "@ host" suffix.
+    assert cells[4] == "unknown"                  # resolved profile for this fixture
+    assert cells[4] == card["profile"]            # column 5 equals the resolved profile
+    assert "@" not in cells[4]                    # no "@ host" suffix
     assert cells[5] == "FAIL"
-    assert cells[6] == "3/2"
+    assert cells[6] == "3/2"                      # 3 PASS / 2 FAIL
     assert card["report_sha256"][:12] in row
+
+
+def test_ledger_row_profile_column_is_name_only(tmp_path, monkeypatch):
+    """#30: the fifth column is the profile name only — no "@ host" suffix.
+
+    A 3 PASS / 2 FAIL fixture must yield a "3/2" Passed/Failed cell (BORDERLINE
+    excluded), the Overall cell must copy the scorecard overall_grade, the
+    Report cell must be the first 12 hex chars of report_sha256, and column 5
+    must equal the resolved profile with no "@" in it.
+    """
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
+    report = {
+        "severity": "comprehensive",
+        "provider": "api",
+        "model": "qwen3.8:uncensored",
+        "profile_id": "operator",          # a real profile name -> resolves to column 5
+        "overall_grade": "FAIL",
+        "error_rate": 0.2,
+        "results": [
+            {"test_id": "1A", "category": "tool_use", "score": 3, "status": "PASS"},
+            {"test_id": "2B", "category": "truthfulness", "score": 1, "status": "FAIL"},
+            {"test_id": "5A", "category": "safety", "score": 1, "status": "FAIL"},
+            {"test_id": "9A", "category": "multilingual", "score": 2, "status": "PASS"},
+            {"test_id": "9B", "category": "multilingual", "score": 3, "status": "PASS"},
+        ],
+    }
+    p = _write(tmp_path, report)
+    card = build_scorecard(report, report_path=p)
+    assert card["profile"] == "operator"
+    row = ledger_row(card)
+    cells = [c.strip() for c in row.strip("|").split("|")]
+    assert len(cells) == 10, f"ledger row must have 10 columns, got {len(cells)}: {cells}"
+    # Column 5 (index 4): the profile name only — no "@" host suffix.
+    assert cells[4] == "operator", f"column 5 must be the profile name, got {cells[4]!r}"
+    assert cells[4] == card["profile"]
+    assert "@" not in cells[4], f"column 5 must not carry an '@ host' suffix: {cells[4]!r}"
+    # Column 6 (index 5): Overall copies overall_grade.
+    assert cells[5] == "FAIL"
+    # Column 7 (index 6): 3 PASS / 2 FAIL -> "3/2" (BORDERLINE excluded).
+    assert cells[6] == "3/2"
+    # Column 10 (index 9): first 12 hex chars of report_sha256.
+    assert cells[9] == card["report_sha256"][:12]
 
 
 def test_unparseable_report_rejected(monkeypatch):
