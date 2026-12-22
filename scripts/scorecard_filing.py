@@ -37,6 +37,16 @@ and ``file_ledger_row`` — the filing decision: contribution off leaves the
 ledger unchanged, a duplicate hash skips the append, otherwise exactly one
 sanitized row is appended.
 
+Part 6 (GitHub #35, spec v0.4 §10.3/§10.7): sanitized scorecard
+pull-request title and body — ``build_scorecard_proposal`` returns the
+exact §10.3 title (``scorecard: <model> <severity> <YYYY-MM-DD> <sha12>``)
+and a body carrying the model, severity, UTC date, overall grade,
+passed/failed counts, the full ``report_sha256``, and the
+``polygraph_version`` — built only from sanitized schema-v2 card fields,
+with no local paths, account names, hostnames, or raw model output, and a
+final §10.7 sanitization pass over both strings. Pure: it returns the
+strings and never opens the pull request.
+
 Part 1 detail — pure resolver for the ``scorecards.contribute`` key of the
 *resolved* battery config. It maps that one key to a boolean decision and
 does nothing else: no
@@ -791,6 +801,79 @@ def file_ledger_row(
     return FilingResult(FILING_APPENDED, append_ledger_row(ledger_text, row), row)
 
 
+# ---------------------------------------------------------------------------
+# Sanitized scorecard pull-request title and body (spec v0.4 §10.3/§10.7, GitHub #35)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ScorecardProposal:
+    """Sanitized pull-request text for one scorecard (spec v0.4 §10.3).
+
+    title -- the exact spec §10.3 title:
+             ``scorecard: <model> <severity> <YYYY-MM-DD> <sha12>``
+             (``<sha12>`` = the first 12 hex of ``report_sha256``)
+    body  -- the spec §10.3 body content: the model, severity, UTC date,
+             overall grade, passed/failed counts, the full
+             ``report_sha256``, and the ``polygraph_version`` — and no
+             hostname, machine name, local username, home path, personal
+             name, or email address (spec §10.7)
+    """
+
+    title: str
+    body: str
+
+
+def build_scorecard_proposal(card: Any, *, date_utc: str) -> ScorecardProposal:
+    """Build the sanitized pull-request title and body for one scorecard.
+
+    Spec v0.4 §10.3: the pull request proposes one ledger row. Its title
+    is ``scorecard: <model> <severity> <YYYY-MM-DD> <sha12>`` (the first
+    12 hex of ``report_sha256``) and its body contains the model,
+    severity, UTC date, overall grade, passed/failed counts, the full
+    ``report_sha256``, and the ``polygraph_version`` — and it contains no
+    hostname, machine name, local username, home path, personal name, or
+    email address (spec §10.7).
+
+    Everything the title and body carry comes from the sanitized
+    schema-v2 card — :func:`validate_scorecard` runs first, so a
+    non-sanitized card is a :class:`ScorecardSchemaError` — and the strict
+    ``YYYY-MM-DD`` date (the same contract as :func:`build_ledger_row`;
+    :class:`LedgerRowError` on violation). ``polygraph_version`` renders
+    as the literal ``unknown`` when the card's value is null — never a
+    local username, home directory name, or machine name (spec §10.5
+    fallback). A final :func:`sanitize_text` pass over both strings is
+    the §10.7 "before a pull request text is proposed" step: path and
+    email forms are replaced with the spec literals even where a field
+    value had slipped through validation.
+
+    Pure: it returns the title and body and never opens the pull
+    request, writes a file, reads environment variables, or contacts a
+    remote — proposing (spec §10.3) is the caller's step.
+    """
+    validated = validate_scorecard(card)
+    date_text = _safe_date(date_utc)
+    title = "scorecard: %s %s %s %s" % (
+        validated["model"],
+        validated["severity"],
+        date_text,
+        validated["report_sha256"][:12],
+    )
+    body = "\n".join(
+        (
+            "Scorecard proposal - appends one sanitized ledger row to `docs/SCORECARDS.md`.",
+            "",
+            "- Model: %s" % validated["model"],
+            "- Severity: %s" % validated["severity"],
+            "- Date (UTC): %s" % date_text,
+            "- Overall grade: %s" % validated["overall_grade"],
+            "- Passed/Failed: %d/%d" % (validated["passed"], validated["failed"]),
+            "- Report SHA-256: %s" % validated["report_sha256"],
+            "- Polygraph version: %s" % (validated["polygraph_version"] or "unknown"),
+        )
+    )
+    return ScorecardProposal(sanitize_text(title), sanitize_text(body))
+
+
 __all__ = [
     "ContributeConfigError",
     "EMAIL_LITERAL",
@@ -808,10 +891,12 @@ __all__ = [
     "FilingResult",
     "LedgerAppendError",
     "LedgerRowError",
+    "ScorecardProposal",
     "ScorecardSchemaError",
     "append_ledger_row",
     "build_ledger_row",
     "build_scorecard",
+    "build_scorecard_proposal",
     "file_ledger_row",
     "is_report_filed",
     "resolve_contribute",

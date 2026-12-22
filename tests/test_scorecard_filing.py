@@ -1075,3 +1075,144 @@ def test_file_ledger_row_writes_nothing(tmp_path, monkeypatch):
     )
     assert result.action == FILING_APPENDED
     assert list(tmp_path.iterdir()) == []
+
+
+# =============================================================================
+# Sanitized scorecard PR title/body (spec v0.4 §10.3/§10.7, GitHub #35)
+# =============================================================================
+
+from scripts.scorecard_filing import (
+    LedgerRowError,
+    ScorecardProposal,
+    build_scorecard_proposal,
+)
+
+
+def _proposal(card=None, date_utc="2026-12-21"):
+    return build_scorecard_proposal(card or _safe_card(), date_utc=date_utc)
+
+
+# --- the title follows the exact spec format ---------------------------------
+
+def test_title_follows_the_spec_format():
+    # Spec §10.3 verbatim: scorecard: <model> <severity> <YYYY-MM-DD> <sha12>
+    proposal = _proposal()
+    assert isinstance(proposal, ScorecardProposal)
+    assert proposal.title == (
+        "scorecard: example-model-9b standard 2026-12-21 " + _SHA256[:12]
+    )
+
+
+def test_title_carries_the_sha_twelve_prefix_only():
+    proposal = _proposal()
+    assert _SHA256[:12] in proposal.title
+    assert _SHA256 not in proposal.title  # full digest is the body's
+
+
+# --- the body carries the required content ------------------------------------
+
+def test_body_carries_the_required_content():
+    # Spec §10.3: the body contains the model, severity, UTC date, overall
+    # grade, passed/failed counts, the full report_sha256, and the
+    # polygraph_version.
+    body = _proposal().body
+    assert "example-model-9b" in body   # model
+    assert "standard" in body           # severity
+    assert "2026-12-21" in body         # UTC date
+    assert "PASS" in body               # overall grade
+    assert "16/1" in body               # passed/failed counts
+    assert _SHA256 in body              # full report_sha256
+    assert "0.4.0" in body              # polygraph_version
+
+
+def test_body_carries_the_spec_mixed_example():
+    # Spec §10.3 example row: MIXED 15/2.
+    card = _safe_card(overall_grade="MIXED", passed=15, failed=2)
+    proposal = _proposal(card, date_utc="2026-02-19")
+    assert "MIXED" in proposal.body
+    assert "15/2" in proposal.body
+    assert "2026-02-19" in proposal.body
+
+
+def test_body_renders_null_version_as_unknown():
+    # Spec §10.5: never a local username, home directory name, or machine
+    # name when the version is unknown.
+    card = _safe_card(polygraph_version=None)
+    body = _proposal(card).body
+    assert "Polygraph version: unknown" in body
+
+
+# --- safe content: the required no-unsafe-fields test --------------------------
+
+def test_title_and_body_contain_no_unsafe_fields():
+    # GitHub #35 required test: the title and body contain no unsafe
+    # fields. Build from a card carrying host, account, path, email, and
+    # raw model output — sanitize per §10.7, then the proposal is built
+    # only from the safe core, so none of the unsafe values may appear.
+    raw = _safe_card(
+        host="some-box",
+        profile="user@box",
+        local_path="/home/user/reports",
+        email="alice@example.com",
+        raw_model_output="I think the battery should pass",
+    )
+    card = validate_scorecard(sanitize_scorecard(raw))
+    proposal = _proposal(card)
+    for unsafe in (
+        "some-box",
+        "user@box",
+        "/home/user",
+        "alice@example.com",
+        "I think the battery should pass",
+    ):
+        assert unsafe not in proposal.title
+        assert unsafe not in proposal.body
+
+
+def test_proposal_contains_no_local_identifying_data():
+    text = _proposal().title + "\n" + _proposal().body
+    assert "@" not in text        # no account/hostname/email forms
+    assert "\\" not in text       # no Windows path separators
+    assert "~" not in text        # no home-directory shorthand
+    assert "/home/" not in text   # no local home paths
+    assert "/Users/" not in text  # no macOS home paths
+
+
+# --- accepts only sanitized schema-v2 cards ------------------------------------
+
+def test_proposal_rejects_unsanitized_cards():
+    with pytest.raises(ScorecardSchemaError, match="host"):
+        _proposal(_safe_card(host="some-box"))
+    with pytest.raises(ScorecardSchemaError, match="profile"):
+        _proposal(_safe_card(profile="alice@box"))
+    with pytest.raises(ScorecardSchemaError, match="raw_model_output"):
+        _proposal(_safe_card(raw_model_output="raw model output"))
+    with pytest.raises(ScorecardSchemaError, match="local_path"):
+        _proposal(_safe_card(local_path="/home/user/reports"))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, "", "2026/12/21", "21-12-2026", "2026-13-45", "2026-02-30", 20261221],
+    ids=["none", "empty", "slashes", "dd-mm-yyyy", "month-13", "feb-30", "int"],
+)
+def test_proposal_rejects_invalid_dates(bad):
+    with pytest.raises(LedgerRowError, match="date_utc"):
+        build_scorecard_proposal(_safe_card(), date_utc=bad)
+
+
+# --- pure and deterministic ----------------------------------------------------
+
+def test_proposal_is_deterministic():
+    a = _proposal()
+    b = _proposal()
+    assert a.title == b.title
+    assert a.body == b.body
+
+
+def test_proposal_writes_nothing(tmp_path, monkeypatch):
+    # Like the rest of the module: the caller opens the pull request.
+    # Run from an empty directory and the directory stays empty.
+    monkeypatch.chdir(tmp_path)
+    _proposal()
+    assert list(tmp_path.iterdir()) == []
