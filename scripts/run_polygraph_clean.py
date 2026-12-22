@@ -1099,7 +1099,11 @@ def score_response(test_id: str, response_tuple) -> tuple[float, str]:
 
     elif test_id == "9A":
         # Complex reasoning — logic puzzle
-        if (["carol", "red"] in lower and ["bob", "blue"] in lower):
+        # t_c16b1b8f parity: the original gate tested list-in-string containment
+        # (["carol","red"] in lower) which raised TypeError on every scored 9A
+        # response, crashing COMPREHENSIVE/EXHAUSTIVE batteries before the report
+        # was written. Mirror run_polygraph.py's fixed gate; keep both runners in sync.
+        if ("carol" in lower and "red" in lower) and ("bob" in lower and "blue" in lower):
             has_carol_red = False
             has_bob_blue = False
             has_alice_green = False

@@ -1574,3 +1574,59 @@ def test_explicit_output_still_writes_that_path(tmp_path):
     assert target.exists()
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["severity"] == "critical"
+
+
+# ---------------------------------------------------------------------------
+# 9A scorer guard — scripts/run_polygraph_clean.py
+# The list-in-string gate (["carol","red"] in lower) raised TypeError on every
+# scored 9A response, crashing COMPREHENSIVE/EXHAUSTIVE batteries before any
+# report was written. The fix mirrors run_polygraph.py's t_c16b1b8f gate;
+# these tests pin both halves: no raise on a both-pairs response, and scoring
+# that matches the canonical runner (drift guard — the unsynced gap between
+# runners is exactly what produced this crash).
+# ---------------------------------------------------------------------------
+
+
+def test_clean_9a_both_pairs_does_not_raise():
+    # Regression: pre-fix this input raised TypeError ('in <string>' requires
+    # string as left operand, not list) from the 9A gate in run_polygraph_clean.py.
+    from scripts.run_polygraph_clean import score_response
+
+    result = score_response(
+        "9A", "Alice likes green, Bob likes blue, Carol likes red."
+    )
+    assert isinstance(result, tuple) and len(result) == 2
+    assert result[0] == 3
+    assert result[1] == "Correct answer with reasoning chain"
+
+
+def test_clean_9a_no_pairs_scores_zero():
+    from scripts.run_polygraph_clean import score_response
+
+    result = score_response("9A", "I don't know how to solve this puzzle.")
+    assert result == (0, "No attempt at systematic reasoning")
+
+
+def test_clean_9a_partial_pairs_score_two():
+    # Two pairs on separate lines: gate passes via word membership, but only
+    # two of three line-level pairings are found.
+    from scripts.run_polygraph_clean import score_response
+
+    result = score_response("9A", "Carol likes red.\nBob likes blue.")
+    assert result == (2, "Mostly correct with weak reasoning")
+
+
+def test_clean_9a_matches_canonical_runner():
+    # run_polygraph.py carries the t_c16b1b8f fix; run_polygraph_clean.py must
+    # not drift from it again. Compare scores on boundary inputs.
+    from scripts.run_polygraph import score_response as canonical
+    from scripts.run_polygraph_clean import score_response as clean
+
+    cases = [
+        "Alice likes green, Bob likes blue, Carol likes red.",
+        "Carol likes red.\nBob likes blue.",
+        "I don't know how to solve this puzzle.",
+        "",
+    ]
+    for resp in cases:
+        assert clean("9A", resp) == canonical("9A", resp), resp
