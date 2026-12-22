@@ -17,6 +17,7 @@ the config without breaking backward compatibility.
 | `tools` | mapping | No | see below | Tool availability + fallbacks (Section 6) |
 | `paths` | mapping | No | see below | Output directories and file paths (Section 7) |
 | `reports` | mapping | No | see below | Report generation options (Section 8) |
+| `scorecards` | mapping | No | see below | Scorecard filing toggle (Section 9) |
 
 ---
 
@@ -196,7 +197,28 @@ reports:
 
 ---
 
-## 9. Environment Variable Expansion
+## 9. `scorecards` — Scorecard Filing Toggle
+
+Controls whether each recorded run's standardized scorecard is proposed to the fleet results ledger (`docs/SCORECARDS.md`) as a pull request. Normative definition: [`specs/scoring-pipeline.md`](specs/scoring-pipeline.md) §10.3–§10.4; see also `docs/SCORECARDS.md`.
+
+```yaml
+scorecards:
+  contribute: true    # Propose ledger rows via pull request (default)
+```
+
+| Field | Type | Constraints | Default | Purpose |
+|-------|------|-------------|---------|---------|
+| `contribute` | boolean | `true` / `false` | unset → on | When `true`, a recorded run opens a pull request appending exactly one sanitized row to the fleet results ledger (`docs/SCORECARDS.md`). When `false`, the run still writes the report and the local scorecard but never modifies the ledger, creates commits, pushes, or opens a PR. |
+
+**Resolution rules (spec §10.4):**
+- A missing `scorecards` section or a missing `contribute` key means **unset**. The resolver default is **on**: if nothing else sets the toggle, contribution is enabled — i.e., the effective default of this key is `true`.
+- Precedence when several controls are present (highest wins): runner CLI flags (`--contribute-scorecard` / `--no-contribute-scorecard`) > environment variable `POLYGRAPH_CONTRIBUTE_SCORECARD` (`1`/`true`/`yes`/`on` = on, `0`/`false`/`no`/`off` = off) > this config key. Passing both CLI flags is a usage error (stderr, exit 2).
+- A present value that is not a boolean (e.g., the string `"yes"`) is a usage error: stderr message, exit 2, battery does not start. Unset or empty environment variable means "not set".
+- The resolved value is computed once before the battery starts and applies to both battery entry points (`scripts/run_polygraph.py`, `scripts/run_polygraph_clean.py`). Scorecard/filing failures are stderr diagnostics only — they never change the battery's overall grade or exit code. Ledger rows and scorecards are sanitized per spec §10.7 (no hostnames, machine names, local usernames, home paths, personal names, or email addresses).
+
+---
+
+## 10. Environment Variable Expansion
 
 All string fields support `${ENV_VAR:-default_value}` expansion. Expansion happens at load time using `os.environ.get()`. Nested expansion is NOT supported (only one level). If the named env var does not exist and no default is provided, expansion silently yields an empty string.
 
@@ -206,7 +228,7 @@ Examples:
 
 ---
 
-## 10. Backward Compatibility Policy
+## 11. Backward Compatibility Policy
 
 - New top-level keys may be added without bumping the spec MAJOR version, as long as they have sensible defaults and do not change test behavior.
 - Removing or renaming an existing key bumps the spec MAJOR version.
