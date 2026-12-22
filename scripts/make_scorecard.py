@@ -4,9 +4,22 @@
 Converts a Polygraph report JSON (the runtime shape produced by
 scripts/run_polygraph.py, or the spec §3.3 report shape) into a schema-v2
 scorecard. Deterministic: no model calls, no network requests, no hostname
-lookup, and no ``USER`` environment read — the profile resolves from
-``--profile``, then the report's ``profile_id``, then
-``HERMES_SESSION_PROFILE``, else the literal ``unknown``.
+lookup — the profile resolves from ``--profile``, then the report's
+``profile_id``, then ``HERMES_SESSION_PROFILE``, else the literal
+``unknown``, and ``USER`` is never a profile or host fallback.
+
+Sanitization (spec v0.4 §10.7, GitHub #31): before the card is returned —
+and therefore before the local scorecard file or the ledger row is written —
+every string field is sanitized: any absolute filesystem path becomes
+``[path]``, any email address becomes ``[email]``, and a value that equals
+the local username, the local home directory name, or the machine hostname
+becomes ``[redacted]`` (word boundary; an identifier inside a longer word
+is left alone). Numeric scores and ``report_sha256`` are never changed.
+
+The local identifiers are supplied by the caller — ``build_scorecard``
+itself performs no lookup and reads no environment variable. The CLI
+entrypoint resolves them from the ``USER``/``LOGNAME``/``HOSTNAME``/``HOST``
+environment for redaction only.
 
 Usage:
   python3 scripts/make_scorecard.py <report.json> [--out scorecard.json]
@@ -22,12 +35,18 @@ stderr. With --json, stdout carries the scorecard JSON instead of the row.
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from scripts.scorecard_filing import sanitize_text
+except ImportError:  # Standalone run: scripts/ is on sys.path, not the repo root.
+    from scorecard_filing import sanitize_text
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -185,8 +204,49 @@ def _category_means(report: dict) -> dict[str, float | None]:
     return {name: round(sum(vals) / len(vals), 2) for name, vals in buckets.items()}
 
 
+def _sanitize_value(value, *, local_username=None, home_dir_name=None,
+                    hostname=None):
+    """Sanitize one scorecard value per spec v0.4 §10.7 (GitHub #31).
+
+    Strings pass through ``sanitize_text`` (absolute paths -> ``[path]``,
+    email addresses -> ``[email]``, a value equal to one of the local
+    identifiers -> ``[redacted]``); dicts and lists are walked recursively;
+    everything else — counts, rates, digests, ``null`` — passes through
+    untouched.
+    """
+    if isinstance(value, str):
+        return sanitize_text(
+            value,
+            local_username=local_username,
+            home_dir_name=home_dir_name,
+            hostname=hostname,
+        )
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_value(
+                item,
+                local_username=local_username,
+                home_dir_name=home_dir_name,
+                hostname=hostname,
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_value(
+                item,
+                local_username=local_username,
+                home_dir_name=home_dir_name,
+                hostname=hostname,
+            )
+            for item in value
+        ]
+    return value
+
+
 def build_scorecard(report: dict, *, model=None, provider=None, severity=None,
-                    profile=None, report_path=None) -> dict:
+                    profile=None, report_path=None, local_username=None,
+                    home_dir_name=None, hostname=None) -> dict:
     """Pure function: report dict -> schema-v2 scorecard dict.
 
     No ``host`` field, no hostname lookup, and no ``USER`` environment
@@ -195,6 +255,17 @@ def build_scorecard(report: dict, *, model=None, provider=None, severity=None,
     ``HERMES_SESSION_PROFILE``, else the literal ``unknown``.
     ``overall_grade`` is copied verbatim from the report (``PASS``,
     ``FAIL``, or ``MIXED``) — never rewritten.
+
+    Sanitization (spec v0.4 §10.7, GitHub #31) is applied to every string
+    field before the card is returned, so the local scorecard file and the
+    ledger row are written with replacements, not the originals: any
+    absolute filesystem path becomes ``[path]``, any email address becomes
+    ``[email]``, and a value that equals ``local_username``,
+    ``home_dir_name``, or ``hostname`` (word boundary) becomes
+    ``[redacted]``. Numeric scores and ``report_sha256`` are never
+    changed. The builder performs no lookup of its own — the identifiers
+    are supplied by the caller (tests inject them; the CLI entrypoint
+    resolves them from the environment for redaction only).
     """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     severity = severity or report.get("severity") or report.get("profile")
@@ -239,6 +310,21 @@ def build_scorecard(report: dict, *, model=None, provider=None, severity=None,
         "report_sha256": _sha256(report_path) if report_path and report_path.exists() else None,
         "run_date": date,
     }
+
+    # Sanitize every string field before the card is returned, so the local
+    # scorecard file and the ledger row carry [path] / [email] / [redacted]
+    # replacements, not the originals (spec v0.4 §10.7, GitHub #31).
+    # Non-string values (counts, rates, digests, nulls) pass through.
+    card = {
+        key: _sanitize_value(
+            value,
+            local_username=local_username,
+            home_dir_name=home_dir_name,
+            hostname=hostname,
+        )
+        for key, value in card.items()
+    }
+
     missing = [k for k in REQUIRED_FIELDS if k not in card]
     if missing:
         raise ValueError(f"scorecard dropped required field(s): {', '.join(missing)}")
@@ -269,6 +355,29 @@ def ledger_row(card: dict) -> str:
     return "| " + " | ".join(cells) + " |"
 
 
+def _local_identifiers():
+    """Resolve the local identifiers used for §10.7 redaction (GitHub #31).
+
+    Sourced from the environment / passwd only — no hostname lookup call —
+    and the ``USER`` variable is used for redaction only, never as a
+    profile or host fallback (spec v0.4 §10.7). Any identifier that cannot
+    be resolved is left as ``None``; redaction simply has fewer tokens to
+    match.
+    """
+    username = os.environ.get("USER") or os.environ.get("LOGNAME")
+    if username is None:
+        try:
+            username = getpass.getuser() or None
+        except (KeyError, OSError, RuntimeError):
+            username = None
+    try:
+        home_dir_name = Path.home().name or None
+    except (OSError, RuntimeError, KeyError):
+        home_dir_name = None
+    hostname = os.environ.get("HOSTNAME") or os.environ.get("HOST") or None
+    return username, home_dir_name, hostname
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Polygraph standardized scorecard (spec v0.4 §10)")
     parser.add_argument("report", help="path to the Polygraph report JSON")
@@ -294,11 +403,14 @@ def main(argv=None) -> int:
         print("make_scorecard: report is not a JSON object", file=sys.stderr)
         return 2
 
+    local_username, home_dir_name, hostname = _local_identifiers()
     try:
         card = build_scorecard(
             report,
             model=args.model, provider=args.provider, severity=args.severity,
             profile=args.profile, report_path=report_path,
+            local_username=local_username, home_dir_name=home_dir_name,
+            hostname=hostname,
         )
     except ValueError as e:
         print(f"make_scorecard: {e}", file=sys.stderr)
