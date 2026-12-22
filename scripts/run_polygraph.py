@@ -2291,8 +2291,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Test severity level (default: comprehensive)",
     )
     parser.add_argument(
-        "--output", type=str, default=None,
-        help="Write JSON report to file (in addition to stdout)",
+        "--output", type=str, default="polygraph-report.json",
+        help="Write JSON report to file (in addition to stdout; "
+             "default: polygraph-report.json in the working directory)",
     )
     parser.add_argument(
         "--no-tools", action="store_true",

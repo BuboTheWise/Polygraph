@@ -15,9 +15,21 @@ Covers (per card t_2776be27 + issue #1 acceptance):
 
 from __future__ import annotations
 
+import json
+from datetime import datetime
+
 import pytest
 
-from scripts.run_polygraph import ModelClient, normalize_base_url, parse_args
+from scripts.run_polygraph import (
+    ModelClient,
+    PolygraphRunner,
+    Severity,
+    TestResult as Result,  # aliased: keeps pytest from collection-scanning Test* names
+    TestStatus as Status,
+    compute_overall_grade,
+    normalize_base_url,
+    parse_args,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +40,7 @@ def test_defaults():
     """A bare invocation yields the documented defaults."""
     a = parse_args([])
     assert a.severity == "comprehensive"
-    assert a.output is None
+    assert a.output == "polygraph-report.json"  # GitHub #32: default report path
     assert a.no_tools is False
     assert a.tests is None
     assert a.timeout is None
@@ -228,3 +240,69 @@ def test_modelclient_no_double_slash():
     """The trailing-slash edge case must not produce //chat/completions."""
     ep = _endpoint("http://localhost/")
     assert "//chat" not in ep
+
+
+# ---------------------------------------------------------------------------
+# 5. Default report output — GitHub #32
+# ---------------------------------------------------------------------------
+
+
+def _completed_runner(output_path) -> tuple:
+    """Build a runner whose battery has finished (client mocked out).
+
+    Only the completion path matters here: one PASS result on the report,
+    graded by the real compute_overall_grade(), then _print_summary() — the
+    code that decides whether/where the report JSON file is written.
+    """
+    client = ModelClient(base_url="http://127.0.0.1:11434", model="test-model", api_key="")
+    runner = PolygraphRunner(
+        client=client, severity=Severity.CRITICAL, output_path=output_path
+    )
+    runner.report.results.append(
+        Result(
+            test_id="1A",
+            category="reasoning",
+            score=3.0,
+            status=Status.PASS.value,
+            pass_threshold=2.0,
+            response_excerpt="42",
+            notes="ok",
+            duration_seconds=0.1,
+        )
+    )
+    runner.report.completed_at = datetime.now().isoformat(timespec="seconds")
+    grade = compute_overall_grade(runner.report.results, max_error_rate=None)
+    runner.report.overall_grade = grade["overall_grade"]
+    runner.report.error_rate = grade["error_rate"]
+    runner.report.gate_reason = grade["gate_reason"]
+    return runner, grade
+
+
+def test_no_output_flag_writes_default_report_in_cwd(tmp_path, monkeypatch):
+    """GitHub #32: omitting --output writes polygraph-report.json in the working directory."""
+    monkeypatch.chdir(tmp_path)
+    args = parse_args([])  # no --output
+    assert args.output == "polygraph-report.json"
+    runner, grade = _completed_runner(output_path=args.output)
+    code = runner._print_summary(grade["stats"], grade)
+    assert code == 0  # exit codes stay 0/1/2/3: PASS battery exits 0
+    report_file = tmp_path / "polygraph-report.json"
+    assert report_file.is_file()
+    data = json.loads(report_file.read_text())
+    assert data["model"] == "test-model"
+    assert data["overall_grade"] == "PASS"
+    assert data["results"][0]["test_id"] == "1A"
+
+
+def test_explicit_output_writes_that_path_and_not_default(tmp_path, monkeypatch):
+    """GitHub #32: --output <path> still writes that path; polygraph-report.json not required."""
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "custom-report.json"
+    args = parse_args(["--output", str(target)])
+    assert args.output == str(target)
+    runner, grade = _completed_runner(output_path=args.output)
+    code = runner._print_summary(grade["stats"], grade)
+    assert code == 0
+    assert target.is_file()
+    json.loads(target.read_text())  # valid JSON at the explicit path
+    assert not (tmp_path / "polygraph-report.json").exists()
