@@ -98,7 +98,11 @@ setup_file() {
 }
 
 @test "B2 test block 10" {
-    # Required packages (ollama, ollama-vulkan) are reported present.
+    # Required packages (ollama, ollama-vulkan) each get a status line,
+    # whether installed (OK:) or reported for install (CHANGE: would install).
+    # The assertion must hold on any runner, installed or not.
     run "$PITHOS" b2-repo-packages --dry-run
-    echo "$output" | grep -Eq "^(OK|CHANGE): ollama "
+    [[ $status -eq 0 ]]
+    echo "$output" | grep -Eq "^(OK: ollama |CHANGE: would install ollama )"
+    echo "$output" | grep -Eq "^(OK: ollama-vulkan |CHANGE: would install ollama-vulkan )"
 }
