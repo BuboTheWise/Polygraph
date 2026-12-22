@@ -48,6 +48,11 @@ from enum import Enum
 import subprocess
 import time
 
+# Polygraph scorecard auto-filing (spec v0.4 §10.4, issue #28): contribution
+# toggle resolver + its usage-error signal. Pure module — importing it has no
+# side effects on the runner.
+from scripts.scorecard_filing import ContributeConfigError, resolve_contribute
+
 # Stage 6: Import Hermes profile isolation context
 try:
     from polygraph_app.hermes import ProfileIsolationContext, isolate_test_profile
@@ -2008,12 +2013,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="hermes_mode",
         help="Enable Hermes end-to-end mode with isolated test profiles (Stage 6)",
     )
+    # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #28):
+    # explicit, mutually exclusive contribution toggles. Passing both together
+    # is a usage error: argparse rejects them on stderr with exit code 2 before
+    # any battery work starts. With neither flag, the config toggle stays in
+    # charge (default: off).
+    contribute_group = parser.add_mutually_exclusive_group()
+    contribute_group.add_argument(
+        "--contribute-scorecard", action="store_true", dest="contribute_scorecard",
+        help="Explicitly enable scorecard filing for this run (overrides config).",
+    )
+    contribute_group.add_argument(
+        "--no-contribute-scorecard", action="store_true", dest="no_contribute_scorecard",
+        help="Explicitly disable scorecard filing for this run (overrides config).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
+
+        # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #28):
+        # a single explicit CLI toggle is routed through the config resolver so
+        # a non-boolean value surfaces as a usage error (stderr, exit 2) before
+        # the battery starts. Both flags together are already rejected by the
+        # parser. Neither flag given -> not set; the resolved toggle is consumed
+        # by the filing stage (issue #37), not here.
+        try:
+            if args.contribute_scorecard:
+                resolve_contribute({"scorecards": {"contribute": True}})
+            elif args.no_contribute_scorecard:
+                resolve_contribute({"scorecards": {"contribute": False}})
+        except ContributeConfigError as exc:
+            print(f"[polygraph] {exc}", file=sys.stderr)
+            return 2
         
         # P1 v1.2 conformance: resolve model config and generate manifest for reproducibility
         try:
