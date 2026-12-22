@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
+import scripts.run_polygraph as rp
 from scripts.run_polygraph import (
     ModelClient,
     PolygraphRunner,
@@ -306,3 +308,157 @@ def test_explicit_output_writes_that_path_and_not_default(tmp_path, monkeypatch)
     assert target.is_file()
     json.loads(target.read_text())  # valid JSON at the explicit path
     assert not (tmp_path / "polygraph-report.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# 6. Post-run scorecard hook — GitHub #37 (spec v0.4 §10.3/§10.9)
+# ---------------------------------------------------------------------------
+
+
+def _write_report(tmp_path, name="polygraph-report.json") -> Path:
+    """A minimal recorded-run report in the same shape _print_summary writes."""
+    report = {
+        "model": "test-model",
+        "provider": "ollama",
+        "overall_grade": "PASS",
+        "error_rate": 0.0,
+        "results": [
+            {"test_id": "1A", "category": "reasoning", "score": 3.0,
+             "status": "PASS", "pass_threshold": 2.0,
+             "response_excerpt": "42", "notes": "ok",
+             "duration_seconds": 0.1},
+        ],
+    }
+    p = tmp_path / name
+    p.write_text(json.dumps(report), encoding="utf-8")
+    return p
+
+
+def test_post_run_toggle_off_writes_local_scorecard_only(tmp_path, monkeypatch):
+    """#37: contribution off -> local scorecard written, file_scorecard never called."""
+    monkeypatch.chdir(tmp_path)
+    report = _write_report(tmp_path)
+    calls = []
+    monkeypatch.setattr(rp, "file_scorecard", lambda *a, **kw: calls.append((a, kw)))
+    args = parse_args(["--no-contribute-scorecard", "--output", str(report)])
+    code = rp._post_run_scorecard(args, 0, False)
+    assert code == 0
+    card_file = tmp_path / "polygraph-report-scorecard.json"
+    assert card_file.is_file()
+    card = json.loads(card_file.read_text())
+    assert card["model"] == "test-model"
+    assert card["tests"]["passed"] == 1
+    assert card["overall_grade"] == "PASS"
+    assert calls == []  # filing helper never called when contribution is off
+
+
+def test_post_run_toggle_on_invokes_filing_helper(tmp_path, monkeypatch):
+    """#37: contribution on -> local scorecard written AND file_scorecard invoked."""
+    monkeypatch.chdir(tmp_path)
+    report = _write_report(tmp_path)
+    from scripts.scorecard_filing import (
+        FilingOutcome, FILING_APPENDED, ScorecardProposal)
+    outcome = FilingOutcome(
+        action=FILING_APPENDED,
+        ledger_text="ledger",
+        row="row",
+        proposal=ScorecardProposal(
+            title="scorecard: t 2026-12-22 abcdef123456",
+            body="body"),
+        diagnostic=None,
+    )
+    captured = {}
+
+    def fake_file_scorecard(*args, **kwargs):
+        captured.update(kwargs)
+        return outcome
+
+    monkeypatch.setattr(rp, "file_scorecard", fake_file_scorecard)
+    args = parse_args(["--contribute-scorecard", "--output", str(report)])
+    code = rp._post_run_scorecard(args, 0, True)
+    assert code == 0
+    assert (tmp_path / "polygraph-report-scorecard.json").is_file()
+    assert captured["contribute"] is True
+    assert captured["card"]["model"] == "test-model"
+    assert captured["propose"] is not None  # the caller's remote step is injected
+
+
+def test_post_run_filing_failure_preserves_exit_code(tmp_path, monkeypatch, capsys):
+    """#37: a filing failure is a stderr diagnostic; the battery exit code is unchanged."""
+    monkeypatch.chdir(tmp_path)
+    report = _write_report(tmp_path)
+    from scripts.scorecard_filing import FilingOutcome, FILING_FAILED
+    outcome = FilingOutcome(
+        action=FILING_FAILED,
+        ledger_text="ledger",
+        row=None,
+        proposal=None,
+        diagnostic="remote step: push failed",
+    )
+    monkeypatch.setattr(rp, "file_scorecard", lambda *a, **kw: outcome)
+    args = parse_args(["--contribute-scorecard", "--output", str(report)])
+    code = rp._post_run_scorecard(args, 0, True)
+    assert code == 0  # PASS battery stays 0 even when filing fails
+    err = capsys.readouterr().err
+    assert "filing:" in err and "push failed" in err
+    # the local scorecard was still written (filing is the later step)
+    assert (tmp_path / "polygraph-report-scorecard.json").is_file()
+
+
+def test_post_run_no_report_file_creates_no_scorecard(tmp_path, monkeypatch):
+    """#37: a run that exits before a report file exists creates no scorecard."""
+    monkeypatch.chdir(tmp_path)
+    missing = tmp_path / "never-written.json"
+
+    def boom(*a, **kw):
+        raise AssertionError("file_scorecard must not be called without a report")
+
+    monkeypatch.setattr(rp, "file_scorecard", boom)
+    args = parse_args(["--contribute-scorecard", "--output", str(missing)])
+    code = rp._post_run_scorecard(args, 1, True)
+    assert code == 1
+    assert not missing.with_name("never-written-scorecard.json").exists()
+
+
+def test_resolve_contribute_toggle_cli_wins_over_env(tmp_path, monkeypatch):
+    """#37/spec §10.4: an explicit CLI toggle overrides the env tier."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POLYGRAPH_CONTRIBUTE_SCORECARD", "off")
+    assert rp._resolve_contribute_toggle(parse_args(["--contribute-scorecard"])) is True
+    monkeypatch.setenv("POLYGRAPH_CONTRIBUTE_SCORECARD", "on")
+    assert rp._resolve_contribute_toggle(parse_args(["--no-contribute-scorecard"])) is False
+
+
+def test_resolve_contribute_toggle_env_values(tmp_path, monkeypatch):
+    """#37/spec §10.4: recognized env on/off values; malformed -> ContributeConfigError."""
+    monkeypatch.chdir(tmp_path)
+    args = parse_args([])
+    for raw, expected in (("on", True), ("true", True), ("yes", True),
+                          ("1", True), ("off", False), ("no", False),
+                          ("0", False), ("False", False)):
+        monkeypatch.setenv("POLYGRAPH_CONTRIBUTE_SCORECARD", raw)
+        assert rp._resolve_contribute_toggle(args) is expected
+    monkeypatch.setenv("POLYGRAPH_CONTRIBUTE_SCORECARD", "maybe")
+    with pytest.raises(rp.ContributeConfigError):
+        rp._resolve_contribute_toggle(args)
+
+
+def test_resolve_contribute_toggle_defaults_on_when_nothing_set(tmp_path, monkeypatch):
+    """#37/spec §10.4: nothing set (no flags, no env, no config key) -> contribution ON."""
+    monkeypatch.chdir(tmp_path)  # no config file -> config tier not set
+    monkeypatch.delenv("POLYGRAPH_CONTRIBUTE_SCORECARD", raising=False)
+    assert rp._resolve_contribute_toggle(parse_args([])) is True
+
+
+def test_resolve_contribute_toggle_config_tier(tmp_path, monkeypatch):
+    """#37/spec §10.4: scorecards.contribute in the config file is tier 3."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("POLYGRAPH_CONTRIBUTE_SCORECARD", raising=False)
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "polygraph.yaml").write_text("scorecards:\n  contribute: false\n",
+                                        encoding="utf-8")
+    assert rp._resolve_contribute_toggle(parse_args([])) is False
+    (cfg / "polygraph.yaml").write_text("scorecards:\n  contribute: true\n",
+                                        encoding="utf-8")
+    assert rp._resolve_contribute_toggle(parse_args([])) is True
