@@ -1,8 +1,12 @@
 """
-Spec v0.3 §10 — scripts/make_scorecard.py guards.
+Spec v0.4 §10 — scripts/make_scorecard.py guards.
 
 The scorecard generator must be deterministic and schema-complete:
-  * schema-v1 fields all present (missing values recorded as null, never dropped)
+  * schema-v2 fields all present (missing values recorded as null, never dropped)
+  * no ``host`` field, no hostname lookup, no ``USER`` environment read —
+    profile resolves ``--profile`` -> report ``profile_id`` ->
+    ``HERMES_SESSION_PROFILE`` -> the literal ``unknown``
+  * overall_grade copies PASS/FAIL/MIXED from the report, never rewritten
   * category means computed from results[] (unscored tests excluded)
   * critical_failures recomputed from config thresholds, not trusted from the report
   * no model calls, no network — pure JSON in -> JSON out
@@ -45,18 +49,20 @@ def _write(tmp_path, report):
     return p
 
 
-def test_runtime_shape_is_schema_complete(tmp_path):
+def test_runtime_shape_is_schema_complete(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
     p = _write(tmp_path, RUNTIME_REPORT["report"])
     card = build_scorecard(RUNTIME_REPORT["report"], report_path=p)
     for field in (
         "scorecard_version", "generated_at", "model", "provider", "severity",
-        "profile", "host", "overall_grade", "tests", "gate_reason",
+        "profile", "overall_grade", "tests", "gate_reason",
         "category_means", "critical_failures", "report_sha256",
     ):
         assert field in card
         if field not in ("polygraph_version",):  # version may legitimately be null
             assert card[field] is not None, f"{field} must be present"
-    assert card["scorecard_version"] == "1"
+    assert card["scorecard_version"] == "2"
+    assert "host" not in card
     assert card["report_sha256"] == hashlib.sha256(p.read_bytes()).hexdigest()
 
 
@@ -87,7 +93,31 @@ def test_critical_failures_from_config_not_report(tmp_path, monkeypatch):
     assert "multilingual" not in card["critical_failures"]
 
 
-def test_spec_shape_summary_and_category_scores(tmp_path):
+def test_profile_resolution_precedence(tmp_path, monkeypatch):
+    """--profile -> report profile_id -> HERMES_SESSION_PROFILE -> unknown."""
+    base = {
+        "overall_grade": "PASS",
+        "model": "m", "provider": "api", "severity": "critical",
+        "results": [{"test_id": "1A", "category": "tool_use", "score": 3, "status": "PASS"}],
+    }
+    p = _write(tmp_path, base)
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
+    # Tier 1: the --profile override wins over the report's profile_id.
+    assert build_scorecard({**base, "profile_id": "report-p"}, profile="cli-p",
+                           report_path=p)["profile"] == "cli-p"
+    # Tier 2: the report's profile_id wins over the environment.
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "env-p")
+    assert build_scorecard({**base, "profile_id": "report-p"},
+                           report_path=p)["profile"] == "report-p"
+    # Tier 3: HERMES_SESSION_PROFILE when the report carries no profile_id.
+    assert build_scorecard(base, report_path=p)["profile"] == "env-p"
+    # Tier 4: the literal "unknown" — even with USER set (it is not read).
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
+    monkeypatch.setenv("USER", "localuser")
+    assert build_scorecard(base, report_path=p)["profile"] == "unknown"
+
+
+def test_spec_shape_summary_and_category_scores(tmp_path, monkeypatch):
     report = {
         "report_type": "battery_result",
         "profile": "comprehensive",
@@ -116,7 +146,8 @@ def test_spec_shape_summary_and_category_scores(tmp_path):
     assert card["critical_failures"] == []
 
 
-def test_missing_optional_fields_are_null_not_dropped(tmp_path):
+def test_missing_optional_fields_are_null_not_dropped(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
     report = {
         "overall_grade": "PASS",
         "model": "m", "provider": "api", "severity": "critical",
@@ -130,18 +161,21 @@ def test_missing_optional_fields_are_null_not_dropped(tmp_path):
     assert card["critical_failures"] == []
 
 
-def test_ledger_row_shape(tmp_path):
+def test_ledger_row_shape(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
     p = _write(tmp_path, RUNTIME_REPORT["report"])
     card = build_scorecard(RUNTIME_REPORT["report"], report_path=p)
     row = ledger_row(card)
     cells = [c.strip() for c in row.strip("|").split("|")]
     assert len(cells) == 10, f"ledger row must have 10 columns, got {len(cells)}: {cells}"
     assert cells[0] == "qwen3.8:uncensored"       # model name first (table is keyed by model)
+    assert cells[4] == "unknown"                  # profile only — no "@ host" suffix
     assert cells[5] == "FAIL"
     assert cells[6] == "3/2"
     assert card["report_sha256"][:12] in row
 
 
-def test_unparseable_report_rejected():
+def test_unparseable_report_rejected(monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
     with pytest.raises((ValueError, KeyError)):
         build_scorecard({"unrelated": True}, model=None)

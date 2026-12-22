@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Polygraph standardized scorecard generator — spec v0.3 §10.
+"""Polygraph standardized scorecard generator — spec v0.4 §10.
 
 Converts a Polygraph report JSON (the runtime shape produced by
-scripts/run_polygraph.py, or the spec §3.3 report shape) into a schema-v1
-scorecard. Deterministic: no model calls, no network requests.
+scripts/run_polygraph.py, or the spec §3.3 report shape) into a schema-v2
+scorecard. Deterministic: no model calls, no network requests, no hostname
+lookup, and no ``USER`` environment read — the profile resolves from
+``--profile``, then the report's ``profile_id``, then
+``HERMES_SESSION_PROFILE``, else the literal ``unknown``.
 
 Usage:
   python3 scripts/make_scorecard.py <report.json> [--out scorecard.json]
                                    [--model M] [--provider P]
-                                   [--severity S] [--profile NAME] [--host HOST]
+                                   [--severity S] [--profile NAME]
                                    [--json]
 
 Default behavior: writes <report-stem>-scorecard.json next to the report,
@@ -22,7 +25,6 @@ import argparse
 import hashlib
 import json
 import os
-import socket
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,7 +39,6 @@ REQUIRED_FIELDS = (
     "provider",
     "severity",
     "profile",
-    "host",
     "polygraph_version",
     "overall_grade",
     "tests",
@@ -54,7 +55,6 @@ NOT_NULL_FIELDS = (
     "model",
     "severity",
     "profile",
-    "host",
     "overall_grade",
     "tests",
     "report_sha256",
@@ -186,13 +186,20 @@ def _category_means(report: dict) -> dict[str, float | None]:
 
 
 def build_scorecard(report: dict, *, model=None, provider=None, severity=None,
-                    profile=None, host=None, report_path=None) -> dict:
-    """Pure function: report dict -> schema-v1 scorecard dict."""
+                    profile=None, report_path=None) -> dict:
+    """Pure function: report dict -> schema-v2 scorecard dict.
+
+    No ``host`` field, no hostname lookup, and no ``USER`` environment
+    read (spec §10.5): the profile resolves from the ``--profile``
+    override, then the report's ``profile_id``, then
+    ``HERMES_SESSION_PROFILE``, else the literal ``unknown``.
+    ``overall_grade`` is copied verbatim from the report (``PASS``,
+    ``FAIL``, or ``MIXED``) — never rewritten.
+    """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     severity = severity or report.get("severity") or report.get("profile")
     profile = profile or report.get("profile_id") or os.environ.get(
-        "HERMES_SESSION_PROFILE") or os.environ.get("USER")
-    host = host or socket.gethostname()
+        "HERMES_SESSION_PROFILE") or "unknown"
     provider = provider or report.get("provider")
     error_rate = report.get("error_rate")
     if isinstance(report.get("summary"), dict):
@@ -216,13 +223,12 @@ def build_scorecard(report: dict, *, model=None, provider=None, severity=None,
             break
 
     card = {
-        "scorecard_version": "1",
+        "scorecard_version": "2",
         "generated_at": now,
         "model": model or report.get("model"),
         "provider": provider,
         "severity": severity,
         "profile": profile,
-        "host": host,
         "polygraph_version": _polygraph_version(),
         "overall_grade": report.get("overall_grade"),
         "tests": _test_counts(report),
@@ -253,7 +259,7 @@ def ledger_row(card: dict) -> str:
         card["provider"] or "n/a",
         card["severity"] or "n/a",
         card["run_date"] or card["generated_at"][:10],
-        f"{card['profile']} @ {card['host']}" if card["profile"] else (card["host"] or "n/a"),
+        f"{card['profile']}" if card["profile"] else "n/a",
         card["overall_grade"] or "n/a",
         f"{t['passed']}/{t['failed']}",
         rate,
@@ -264,14 +270,13 @@ def ledger_row(card: dict) -> str:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Polygraph standardized scorecard (spec v0.3 §10)")
+    parser = argparse.ArgumentParser(description="Polygraph standardized scorecard (spec v0.4 §10)")
     parser.add_argument("report", help="path to the Polygraph report JSON")
     parser.add_argument("--out", help="scorecard output path (default: <report-stem>-scorecard.json)")
     parser.add_argument("--model", help="override model name (when absent from the report)")
     parser.add_argument("--provider", help="override provider (when absent from the report)")
     parser.add_argument("--severity", help="override severity/profile name")
     parser.add_argument("--profile", help="override Hermes profile name")
-    parser.add_argument("--host", help="override host name")
     parser.add_argument("--json", action="store_true", help="print the scorecard JSON on stdout")
     args = parser.parse_args(argv)
 
@@ -293,7 +298,7 @@ def main(argv=None) -> int:
         card = build_scorecard(
             report,
             model=args.model, provider=args.provider, severity=args.severity,
-            profile=args.profile, host=args.host, report_path=report_path,
+            profile=args.profile, report_path=report_path,
         )
     except ValueError as e:
         print(f"make_scorecard: {e}", file=sys.stderr)
