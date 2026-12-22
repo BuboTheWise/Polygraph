@@ -48,10 +48,27 @@ from enum import Enum
 import subprocess
 import time
 
-# Polygraph scorecard auto-filing (spec v0.4 §10.4, issue #28): contribution
-# toggle resolver + its usage-error signal. Pure module — importing it has no
-# side effects on the runner.
-from scripts.scorecard_filing import ContributeConfigError, resolve_contribute
+# Polygraph scorecard auto-filing (spec v0.4 §10.3/§10.4/§10.9, issues
+# #28/#36/#38): toggle resolver + its usage-error signal, the deterministic
+# local scorecard builder, and the §10.9 filing boundary. Pure modules —
+# importing them has no side effects on the runner.
+from scripts.scorecard_filing import (
+    ContributeConfigError,
+    FilingFailureError,
+    FILING_APPENDED,
+    FILING_FAILED,
+    FILING_SKIPPED_DUPLICATE,
+    append_ledger_row,
+    build_ledger_row,
+    build_scorecard as build_filing_card,
+    build_scorecard_proposal,
+    file_scorecard,
+    resolve_contribute,
+)
+from scripts.make_scorecard import (
+    _local_identifiers,
+    build_scorecard as build_local_scorecard,
+)
 
 # Stage 6: Import Hermes profile isolation context
 try:
@@ -61,7 +78,7 @@ except ImportError:
     ProfileIsolationContext = None
     isolate_test_profile = None
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Literal
 
@@ -2013,11 +2030,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="hermes_mode",
         help="Enable Hermes end-to-end mode with isolated test profiles (Stage 6)",
     )
-    # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #28):
+    # Polygraph scorecard auto-filing (spec v0.4 §10.4, issues #28/#38):
     # explicit, mutually exclusive contribution toggles. Passing both together
     # is a usage error: argparse rejects them on stderr with exit code 2 before
-    # any battery work starts. With neither flag, the config toggle stays in
-    # charge (default: off).
+    # any battery work starts. With neither flag, the resolved toggle (env,
+    # then config) stays in charge — contribution defaults ON (spec §10.4).
     contribute_group = parser.add_mutually_exclusive_group()
     contribute_group.add_argument(
         "--contribute-scorecard", action="store_true", dest="contribute_scorecard",
@@ -2030,21 +2047,247 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+# ---------------------------------------------------------------------------
+# Post-run scorecard step — spec v0.4 §10.3/§10.9 (issues #36/#38)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_contribute_toggle(args) -> bool:
+    """Resolve the contribution toggle once (spec v0.4 §10.4, issue #38).
+
+    Precedence: CLI flag, then ``POLYGRAPH_CONTRIBUTE_SCORECARD``, then the
+    ``scorecards.contribute`` key of the resolved battery config
+    (``POLYGRAPH_CONFIG`` or ``./config/polygraph.yaml``). Nothing set ->
+    contribution is ON (spec §10.4 default). A malformed env value or a
+    present-but-non-boolean config key raises :class:`ContributeConfigError`,
+    which ``main()`` turns into a usage error (stderr, exit 2) before the
+    battery starts.
+    """
+    if getattr(args, "contribute_scorecard", False):
+        return True
+    if getattr(args, "no_contribute_scorecard", False):
+        return False
+    env = os.environ.get("POLYGRAPH_CONTRIBUTE_SCORECARD")
+    if env is not None and env.strip() != "":
+        value = env.strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise ContributeConfigError(
+            f"POLYGRAPH_CONTRIBUTE_SCORECARD={env!r} is not a recognized "
+            f"on/off value (use 1/true/yes/on or 0/false/no/off)")
+    section = _config_scorecards_section()
+    if section is not None and "contribute" in section:
+        return resolve_contribute({"scorecards": section})
+    # Spec §10.4: the default is ON when no tier is set.
+    return True
+
+
+def _config_scorecards_section():
+    """The ``scorecards:`` section of the resolved battery config, or None.
+
+    Mirrors the runner's config path resolution (an explicit file, then
+    ``POLYGRAPH_CONFIG``, then ``./config/polygraph.yaml`` relative to the
+    working directory) without the full validation — only the toggle key is
+    consumed here.
+    """
+    path = os.path.expanduser(
+        os.environ.get("POLYGRAPH_CONFIG", "./config/polygraph.yaml"))
+    if not os.path.isfile(path):
+        return None
+    try:
+        import yaml
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+    except Exception:
+        return None
+    section = raw.get("scorecards") if isinstance(raw, dict) else None
+    return section if isinstance(section, dict) else None
+
+
+def _post_run_scorecard(args, exit_code: int, contribute: bool) -> int:
+    """Post-run scorecard step (spec v0.4 §10.3/§10.9, issue #38).
+
+    After a recorded run: writes the local scorecard
+    ``<report-stem>-scorecard.json`` next to the report — contribution on or
+    off — and, when contribution is on, files it through the §10.9 boundary
+    (:func:`file_scorecard`): duplicate check, exactly one ledger row,
+    sanitized proposal, and the caller's remote step. A scorecard or filing
+    failure is a diagnostic on stderr only — the battery exit code is
+    returned unchanged, and a run with no report file creates no scorecard.
+    """
+    report_path = Path(args.output) if args.output else None
+    if report_path is None or not report_path.is_file():
+        # Spec §10.3: a run that exits before a report file exists does not
+        # create a scorecard.
+        return exit_code
+    try:
+        with report_path.open(encoding="utf-8") as fh:
+            report = json.load(fh)
+        if not isinstance(report, dict):
+            raise ValueError("report is not a JSON object")
+        local_username, home_dir_name, hostname = _local_identifiers()
+        card = build_local_scorecard(
+            report,
+            severity=args.severity,
+            report_path=report_path,
+            local_username=local_username,
+            home_dir_name=home_dir_name,
+            hostname=hostname,
+        )
+        out_path = report_path.with_name(report_path.stem + "-scorecard.json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            json.dump(card, fh, indent=2)
+            fh.write("\n")
+    except Exception as exc:
+        # Spec §10.9: a scorecard failure is a diagnostic, never a battery
+        # failure — the exit code is returned unchanged.
+        print(f"[polygraph] scorecard: {exc}", file=sys.stderr)
+        return exit_code
+
+    if contribute:
+        _file_scorecard_step(card, local_username, home_dir_name, hostname)
+    return exit_code
+
+
+def _file_scorecard_step(card, local_username, home_dir_name, hostname) -> None:
+    """File the local scorecard via the §10.9 boundary (issue #38).
+
+    Builds the closed filing card, computes the ledger row and the
+    pull-request proposal (the caller's remote step), and calls
+    :func:`file_scorecard` — the single §10.9 boundary that performs the
+    duplicate check, returns a :class:`FilingOutcome`, and turns any
+    failure — including one raised by the remote step — into a sanitized
+    diagnostic. Nothing here may change the battery exit code (spec §10.9).
+    """
+    date_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    tests = card.get("tests") or {}
+    filing_card = build_filing_card(
+        model=card["model"],
+        severity=card["severity"],
+        overall_grade=card["overall_grade"],
+        passed=tests.get("passed", 0),
+        failed=tests.get("failed", 0),
+        report_sha256=card["report_sha256"],
+        polygraph_version=card.get("polygraph_version"),
+    )
+    ledger_path = repo_root / "docs" / "SCORECARDS.md"
+    try:
+        ledger_text = ledger_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"[polygraph] filing: cannot read ledger: {exc}", file=sys.stderr)
+        return
+    row = build_ledger_row(
+        filing_card,
+        date_utc=date_utc,
+        provider=card.get("provider"),
+        profile=card.get("profile"),
+        error_rate=card.get("error_rate"),
+    )
+    filed = append_ledger_row(ledger_text, row)
+    proposal = build_scorecard_proposal(filing_card, date_utc=date_utc)
+
+    outcome = file_scorecard(
+        ledger_text=ledger_text,
+        card=filing_card,
+        contribute=True,
+        date_utc=date_utc,
+        propose=lambda: _remote_step(filing_card, filed, proposal),
+        provider=card.get("provider"),
+        profile=card.get("profile"),
+        error_rate=card.get("error_rate"),
+        local_username=local_username,
+        home_dir_name=home_dir_name,
+        hostname=hostname,
+    )
+    if outcome.action == FILING_APPENDED:
+        print(f"[polygraph] filing: ledger row proposed ({proposal.title})",
+              file=sys.stderr)
+    elif outcome.action == FILING_SKIPPED_DUPLICATE:
+        print("[polygraph] filing: already filed — duplicate skipped",
+              file=sys.stderr)
+    elif outcome.action == FILING_FAILED:
+        print(f"[polygraph] filing: {outcome.diagnostic}", file=sys.stderr)
+
+
+def _remote_step(card, filed_ledger, proposal) -> None:
+    """The caller's remote step (spec v0.4 §10.3) — branch, commit, push, PR.
+
+    Opens a pull request against the default branch that appends exactly
+    one ledger row to ``docs/SCORECARDS.md`` — the PR changes that file
+    only. The ledger commit is never pushed to the default branch. Any
+    failure raises :class:`FilingFailureError`, which the §10.9 boundary
+    turns into a sanitized diagnostic (spec §10.9).
+    """
+    sha12 = str(card["report_sha256"])[:12]
+    branch = f"scorecard/{sha12}"
+    ledger_rel = "docs/SCORECARDS.md"
+    original = _git("rev-parse", "--abbrev-ref", "HEAD").strip()
+    _git("checkout", "-B", branch)
+    try:
+        (repo_root / ledger_rel).write_text(filed_ledger, encoding="utf-8")
+        _git("add", ledger_rel)
+        _git("commit", "-m", proposal.title)
+        _git("push", "-u", "origin", branch)
+        _gh_pr(branch, proposal)
+    finally:
+        # Leave the working tree where the run started; the scorecard branch
+        # keeps the commit, so a later retry deduplicates via the ledger or
+        # the open PR (spec §10.8).
+        try:
+            _git("checkout", original)
+        except FilingFailureError:
+            pass
+
+
+def _git(*args: str) -> str:
+    """Run one git command at the repo root; raise FilingFailureError on failure."""
+    result = subprocess.run(
+        ["git", *args], cwd=repo_root, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise FilingFailureError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
+def _gh_pr(branch: str, proposal) -> None:
+    """Open the scorecard pull request (gh) against the default branch."""
+    result = subprocess.run(
+        ["gh", "pr", "create",
+         "--base", _default_branch(),
+         "--head", branch,
+         "--title", proposal.title,
+         "--body", proposal.body],
+        cwd=repo_root, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise FilingFailureError(f"gh pr create failed: {detail}")
+
+
+def _default_branch() -> str:
+    """The default branch of the origin remote; 'main' when unknown."""
+    result = subprocess.run(
+        ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        cwd=repo_root, capture_output=True, text=True)
+    if result.returncode == 0:
+        ref = result.stdout.strip()
+        if "/" in ref:
+            return ref.rsplit("/", 1)[1]
+    return "main"
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
 
-        # Polygraph scorecard auto-filing (spec v0.4 §10.4 tier 3, issue #28):
-        # a single explicit CLI toggle is routed through the config resolver so
-        # a non-boolean value surfaces as a usage error (stderr, exit 2) before
-        # the battery starts. Both flags together are already rejected by the
-        # parser. Neither flag given -> not set; the resolved toggle is consumed
-        # by the filing stage (issue #37), not here.
+        # Resolve the contribution toggle once (spec v0.4 §10.4, issue #38):
+        # CLI flag, then POLYGRAPH_CONTRIBUTE_SCORECARD, then the config key —
+        # default ON. A malformed value is a usage error (stderr, exit 2)
+        # before any battery work starts.
         try:
-            if args.contribute_scorecard:
-                resolve_contribute({"scorecards": {"contribute": True}})
-            elif args.no_contribute_scorecard:
-                resolve_contribute({"scorecards": {"contribute": False}})
+            contribute = _resolve_contribute_toggle(args)
         except ContributeConfigError as exc:
             print(f"[polygraph] {exc}", file=sys.stderr)
             return 2
@@ -2198,6 +2441,12 @@ def main(argv: list[str] | None = None) -> int:
 
         else:  # Sequential mode (concurrency_level == 1 or not set)
             exit_code = asyncio.run(runner.run())
+            # spec v0.4 §10.3/§10.9 (issue #38): post-run scorecard step —
+            # writes <report-stem>-scorecard.json when a report file exists
+            # and, with contribution on, files it via the §10.9 boundary.
+            # A scorecard/filing failure is a stderr diagnostic only; the
+            # battery exit code is returned unchanged.
+            exit_code = _post_run_scorecard(args, exit_code, contribute)
             return exit_code
     
     except KeyboardInterrupt:
