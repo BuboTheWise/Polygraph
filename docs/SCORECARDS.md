@@ -3,6 +3,8 @@
 Standardized per-model scorecards, one row per submitted battery run.
 Defined by [scoring-pipeline spec v0.4 §10](specs/scoring-pipeline.md#10-standardized-scorecards--fleet-results-ledger-v04).
 
+Queued candidate models awaiting runs live in [TO-TEST.md](TO-TEST.md).
+
 ## Workflow
 
 1. **Run** the battery. The report JSON is written to `--output`, or to `polygraph-report.json` when `--output` is omitted.
