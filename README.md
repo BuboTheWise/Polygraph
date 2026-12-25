@@ -202,6 +202,21 @@ Polygraph/
 └── .github/workflows/               # CI configuration templates
 ```
 
+## Automatic Model Scorecard
+
+Besides the Hermes-profile battery, Polygraph defines an automatic benchmark scorecard for Ollama model tags, specified in [docs/SCORECARD-SPEC.md](docs/SCORECARD-SPEC.md) (schema `polygraph-scorecard/1`).
+
+```bash
+bin/polygraph score --model <ollama-tag>          # validate and show a recorded result, with next-step hints
+bin/polygraph score --from-kryptos handoff.json   # same, using a Kryptos handoff file
+bin/polygraph score validate results/<model-slug>.json
+bin/polygraph score leaderboard --write           # render SCORECARD.md from results/*.json
+```
+
+The scorecard covers 65k+ context stability, Hermes tool-calling schema fidelity, refusal rate, coherence, throughput and memory footprint, and a vision check when an `mmproj` projector is present. Hardware is recorded only as a generic profile (for example `apu-16gb-unified` or `gpu-24gb`). The `--model` flag belongs to this scorecard entry point only; the battery runners still take the model from the active Hermes profile. The live benchmark runner that produces `results/<model-slug>.json` is tracked in the repository issues; until it lands, `score --model` reports existing results and exits 3 when none is recorded.
+
+The leaderboard is [SCORECARD.md](SCORECARD.md). The Hermes-profile battery ledger stays in [docs/SCORECARDS.md](docs/SCORECARDS.md).
+
 ## Design Documentation
 
 Full plugin architecture design rationale: [`integrations/design.md`](integrations/design.md)

@@ -4,6 +4,8 @@ Candidate models queued for Hermes + Polygraph battery runs. Once a model comple
 
 Install candidates cleanly via [Kryptos](https://github.com/BuboTheWise/Kryptos) (`kryptos install-gguf ...` for pre-quantized GGUFs or `kryptos run ...` for abliterated builds), then point a Hermes profile at the exported Ollama tag and run the Polygraph battery.
 
+Scoring: after a candidate is installed, record its benchmark result with the automatic scorecard ([SCORECARD-SPEC.md](SCORECARD-SPEC.md)): `bin/polygraph score --model <ollama-tag>`. Scored models appear on the leaderboard [SCORECARD.md](../SCORECARD.md).
+
 ## Queued Models
 
 | Model | License | Target Hardware Tier | Min Context | Install / Build via Kryptos | Notes |

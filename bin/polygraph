@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Polygraph scorecard entry point. See docs/SCORECARD-SPEC.md.
+# Usage: bin/polygraph score [--model TAG | --from-kryptos FILE | validate FILE | leaderboard] [--json]
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$here/../scripts/scorecard.py" "$@"
