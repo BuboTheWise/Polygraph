@@ -1,5 +1,9 @@
 # Polygraph — Model Verification Battery
 
+> The unexamined life is not worth living.
+>
+> — Plato, *Apology* 38a (c. 399 BC)
+
 Standardized testing framework for verifying LLM capability and reliability. Run this battery whenever you need empirical proof that a model actually does what it claims — after provider changes, new deployments, or when suspicious behavior is detected.
 
 ## Core Philosophy
