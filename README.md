@@ -58,8 +58,8 @@ Two rules codified from the 2026-11-15 incident (runner was modified instead of 
 ## Quick Start
 
 ```bash
-# Install dependency
-pip install httpx
+# Install dependencies
+python3 -m pip install pyyaml httpx
 
 # Run critical severity (8 tests, ~5 min)
 python3 scripts/run_polygraph.py --severity critical
@@ -69,6 +69,14 @@ python3 scripts/run_polygraph.py --severity comprehensive
 
 # Output JSON to file for CI integration
 python3 scripts/run_polygraph.py --severity exhaustive --output results.json
+```
+
+The default severity is `comprehensive`; pass `--severity` explicitly. Set `HERMES_HOME` to the intended profile and leave concurrency at its default of 1. Use `--no-contribute-scorecard` for a run that should not file a scorecard.
+
+Read the verdict from the JSON report (`overall_grade` and `gate_reason`). In fish, when piping output to `tee`, the runner's exit code is `$pipestatus[1]`. See [SKILL.md](SKILL.md) for exit codes and failure diagnosis. Offline regression tests for scoring and configuration:
+
+```fish
+python3 -m pytest tests/test_score_response_branches.py tests/test_config_resolution.py tests/test_spec_version_identity.py
 ```
 
 > **Identity boundary:** the model tested is whatever the active Hermes profile runs. `POLYGRAPH_CONFIG` selects only the battery config (severity, thresholds, timeouts) — never the model — and `spec.version` is provenance metadata, never a model name. See Operating Model → *Battery Config vs. Model Identity*; [issue #18](https://github.com/BuboTheWise/polygraph/issues/18) (ruling in `docs/specs/model-identity.md`, commit `b6edfea`).
