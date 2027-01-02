@@ -128,6 +128,10 @@ from scripts.make_scorecard import (
 #: Fallback endpoint when the supplied base URL is empty/None (local Ollama).
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 
+#: Batch size for processing tests in groups to prevent context window overflow.
+#: Each batch gets a fresh ModelClient instance with new conversation context.
+BATCH_SIZE = 7
+
 
 def normalize_base_url(url: Optional[str] = None) -> str:
     """Normalize a base URL into a single canonical ``/v1/chat/completions`` endpoint.
@@ -2915,7 +2919,67 @@ def main(argv: list[str] | None = None) -> int:
         else:  # Sequential mode (concurrency_level == 1 or not set)
             # Ensure asyncio is explicitly imported for sequential execution
             import asyncio
-            exit_code = asyncio.run(runner.run())
+
+            # Batch processing: wrap run() to create fresh ModelClient per batch
+            # This prevents context window overflow from accumulating all 21 tests
+            async def _run_batched():
+                # Get all test IDs to run (may be filtered by args.tests)
+                test_ids = getattr(runner, 'test_ids', list(TESTS.keys()))
+                
+                if not test_ids:
+                    print("[batch] No tests defined - returning empty result")
+                    return 0
+                
+                # Split into batches of BATCH_SIZE (fresh context per batch)
+                import math
+                num_batches = math.ceil(len(test_ids) / BATCH_SIZE)
+                
+                print(f"[batch] Processing {len(test_ids)} tests in {num_batches} batches (size={BATCH_SIZE})")
+                
+                for batch_num in range(num_batches):
+                    start_idx = batch_num * BATCH_SIZE
+                    end_idx = min(start_idx + BATCH_SIZE, len(test_ids))
+                    
+                    # Create FRESH ModelClient for this batch (context reset)
+                    effective_timeout = getattr(runner.client, 'request_timeout', 120.0)
+                    fresh_client = ModelClient(
+                        base_url=getattr(runner.client, '_base_url', DEFAULT_BASE_URL),
+                        model=getattr(runner.client, 'model', 'qwen3.5:9b'),
+                        api_key=getattr(runner.client, 'api_key', '[REDACTED]'),
+                        provider=getattr(runner.client, 'provider', 'ollama'),
+                        request_timeout=effective_timeout,  # Short timeout per-request
+                    )
+                    
+                    try:
+                        print(f"[batch {batch_num + 1}/{num_batches}] Running tests {test_ids[start_idx:end_idx]}")
+                        
+                        # Create runner with fresh client and run the batch
+                        batch_runner = PolygraphRunner(
+                            client=fresh_client,
+                            severity=runner.severity,
+                            output_path=runner.output_path,
+                            no_tools=runner.no_tools,
+                            args=args,
+                            hermes_mode=runner.hermes_mode,
+                            profile_ctx=getattr(runner, '_profile_ctx', None),
+                        )
+                        batch_runner.test_ids = test_ids[start_idx:end_idx]
+                        
+                        # Run this batch and get exit code
+                        batch_exit_code = asyncio.run(batch_runner.run())
+                        
+                        if batch_exit_code != 0:
+                            return batch_exit_code
+                    
+                    except Exception as exc:
+                        print(f"[batch {batch_num + 1}/{num_batches}] Error: {exc}", file=sys.stderr)
+                        return 2
+                
+                # All batches completed successfully
+                print("[batch] All tests finished")
+                return 0
+            
+            exit_code = asyncio.run(_run_batched())
             # spec v0.4 §10.3/§10.9 (issue #37): post-run scorecard step —
             # local scorecard + filing (when contribution is on). Never
             # changes the battery exit code; a run with no report file
