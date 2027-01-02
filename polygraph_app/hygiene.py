@@ -293,7 +293,7 @@ def write_manifest_json(artifact_dir: str, root_path: str,
             "endpoint": normalize_url(endpoint) if endpoint else "",
         },
         "server_version": os.environ.get("SERVER_VERSION", "unknown"),
-        "engine_version": "ollama" if provider.lower() == "ollama" else "openai",
+        "engine_version": provider or "chat_completions",
     }
     
     manifest_path = Path(artifact_dir) / "manifest.json"

@@ -20,6 +20,10 @@ from typing import Optional, List, Dict, Any
 import time
 import tempfile
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 
 @dataclass
 class ProfileIsolationContext:
@@ -143,8 +147,14 @@ def setup_isolated_profile(
     # Use source profile's model info for base_url
     config_path = Path(hermes_home) / "config.yaml" if hermes_home else None
     
-    # Extract base_url from config or use default (don't pass --model/--base-url identity flags)
-    model_base_url = os.environ.get("MODEL_BASE_URL", "http://localhost:11434/v1")
+    # Read the source profile endpoint when present. Never invent a host.
+    model_base_url = ""
+    try:
+        from scripts.model_identity import resolve_model_identity
+        identity = resolve_model_identity(Path(hermes_home) / "config.yaml")
+        model_base_url = identity.base_url
+    except Exception:
+        model_base_url = ""
     
     isolated_base_url = model_base_url
     
@@ -312,8 +322,30 @@ def serialize_report(report: Dict[str, Any]) -> dict:
     }
 
 
+def identity_model_name(profile_ctx) -> str:
+    """Resolve the model id from the isolated profile or the active agent config."""
+    from scripts.model_identity import resolve_model_identity
+    candidates = []
+    if profile_ctx is not None:
+        if getattr(profile_ctx, "workdir", None):
+            candidates.append(Path(profile_ctx.workdir) / "config.yaml")
+    hermes_home = os.environ.get("HERMES_HOME")
+    if hermes_home:
+        candidates.append(Path(hermes_home) / "config.yaml")
+    last_error = None
+    for path in candidates:
+        try:
+            return resolve_model_identity(path).model_id
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(
+        "No active model resolvable for Hermes mode; Polygraph will not pick a model."
+        + (f" ({last_error})" if last_error else "")
+    )
+
+
 def run_polygraph_hermes_mode(
-    source_profile: str = "operator",
+    source_profile: str = "profile",
     severity: str = "comprehensive",
     tests: Optional[List[str]] = None,
     output_path: Optional[str] = None,
@@ -377,7 +409,7 @@ def run_polygraph_hermes_mode(
         # Run test via Hermes mode
         result = run_hermes_mode_tests(
             prompt=prompt,
-            model_name="qwen3.5:9b",  # From profile config
+            model_name=identity_model_name(profile_ctx),
             base_url=profile_ctx.isolated_base_url,
             profile_id=profile_ctx.profile_id,
             bank_id=profile_ctx.bank_id,
@@ -405,8 +437,13 @@ def run_polygraph_hermes_mode(
     
     overall_grade = "PASS" if (passed / total_scored) >= 0.7 else "FAIL" if total_scored > 0 else "SKIP_ALL"
     
+    try:
+        resolved_model = identity_model_name(profile_ctx)
+    except Exception:
+        resolved_model = results[0].get("model", "") if results else ""
+
     report_data = {
-        "model": "qwen3.5:9b",
+        "model": resolved_model,
         "provider": "hermes-cli",
         "severity": severity,
         "overall_grade": overall_grade,

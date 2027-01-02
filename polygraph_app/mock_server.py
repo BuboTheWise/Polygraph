@@ -136,7 +136,7 @@ class MockResponse:
 class MockServer:
     """Lightweight in-process mock OpenAI-compatible endpoint."""
     
-    def __init__(self, model: str = "qwen3.5:9b"):
+    def __init__(self, model: str = "mock-model"):
         self.model = model
     
     async def run_requests_async(self, request_data: dict[str, Any], **kwargs) -> []:
@@ -389,7 +389,7 @@ def run_mock_server_tests():
     # Test 11: Config redaction
     print("\n[TEST 11] Config redaction:")
     config = {
-        "model": "qwen3.5:9b",
+        "model": "mock-model",
         "fake_secret_key": "SECRET",
         "api_key": "KEY",
         "password": "PASS",

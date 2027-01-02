@@ -13,11 +13,16 @@ Provides:
 """
 
 import os
+import sys
 import shutil
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 @dataclass
@@ -62,10 +67,17 @@ def copy_profile_without_logging(source: str, target: str) -> bool:
         return False
 
 
+def read_profile_model(profile_dir: str | Path | None) -> tuple[str, str]:
+    """Return ``(model_id, api_mode)`` from a profile directory."""
+    from scripts.model_identity import read_profile_model as _read
+    return _read(profile_dir)
+
+
 def isolate_test_profile(
-    source_profile: str = "operator",
+    source_profile: str = "profile",
     workdir: Optional[str] = None,
-    suffix: str = "_test"
+    suffix: str = "_test",
+    base_url: Optional[str] = None,
 ) -> ProfileIsolationContext:
     """Create an isolated test profile by cloning the source profile.
     
@@ -79,7 +91,7 @@ def isolate_test_profile(
     - Session dirs and state DB per-profile
     
     Args:
-        source_profile: Name of the source profile (e.g., "operator")
+        source_profile: Name of the source profile
         workdir: Optional base workdir for isolation
         suffix: Suffix to append to clone name
         
@@ -96,9 +108,12 @@ def isolate_test_profile(
     target_base = Path(workdir)
     target_base.mkdir(parents=True, exist_ok=True)
     
-    # Use source profile's base_url as isolated_base_url (or construct one)
-    config_path = Path(hermes_home) / "config.yaml" if hermes_home else None
-    model_base_url = os.environ.get("MODEL_BASE_URL", "http://localhost:11434/v1")
+    # Use the already-resolved agent endpoint. Never invent a host.
+    model_base_url = (base_url or "").strip()
+    if not model_base_url:
+        from scripts.model_identity import resolve_model_identity
+        identity = resolve_model_identity(Path(hermes_home) / "config.yaml")
+        model_base_url = identity.base_url
     
     # Create clone ID based on source and suffix
     clone_id = f"{source_profile}{suffix}_{hashlib.md5(workdir.encode()).hexdigest()[:8]}"

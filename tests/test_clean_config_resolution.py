@@ -107,12 +107,10 @@ def test_success_path_resolves_model_block(tmp_path, monkeypatch):
 
 
 def test_success_path_falls_back_to_provider_chain(tmp_path, monkeypatch):
-    """No ``model:`` block on a loadable config: fall back to provider_chain[0]
-    rather than any hardcoded name."""
+    """No ``model:`` block: resolution must fail. provider_chain is not identity."""
     _write_profile(tmp_path, monkeypatch, PROFILE_CONFIG_CHAIN_ONLY)
-    manifest = run_polygraph_clean._resolve_model_config_and_plugins()
-    assert manifest["model_alias"] == "legacy-chain-model"
-    assert manifest["endpoint"] == "http://127.0.0.1:9999/v1"
+    with pytest.raises(RuntimeError, match="endpoint|model|profile"):
+        run_polygraph_clean._resolve_model_config_and_plugins()
 
 
 def test_fallback_path_resolves_model_block(tmp_path, monkeypatch):
@@ -132,8 +130,7 @@ def test_endpoint_always_carries_scheme(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("POLYGRAPH_CONFIG", raising=False)
-    for text in (PROFILE_CONFIG_SUCCESS, PROFILE_CONFIG_CHAIN_ONLY,
-                 PROFILE_CONFIG_FALLBACK):
+    for text in (PROFILE_CONFIG_SUCCESS, PROFILE_CONFIG_FALLBACK):
         (home / "config.yaml").write_text(text)
         manifest = run_polygraph_clean._resolve_model_config_and_plugins()
         endpoint = manifest["endpoint"]

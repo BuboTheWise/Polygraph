@@ -8,7 +8,7 @@ Invariant under test: a ``StreamMetrics`` instance is never stringified into
 ``TestResult.response_excerpt`` — the report gets only the human-readable
 assistant payload. The pre-fix builder (``f"{response[0]}: {response[1]}"``)
 interpolated the full dataclass repr into the excerpt in 21/21 tests of every
-recorded report (qwen3.6 + qwen4, 2026-12-12 baselines).
+recorded report.
 
 Scoring input (``score_response``) is deliberately unchanged, so scores
 cannot drift; the "no drift" property of the recorded 12-12 reports is

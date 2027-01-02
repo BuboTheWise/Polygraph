@@ -196,12 +196,10 @@ def test_normalize_base_url_single_v1(raw):
 
 
 @pytest.mark.parametrize("raw", ["", None])
-def test_normalize_base_url_empty_defaults_local(raw):
-    """Empty/None base_url defaults to the local Ollama endpoint — never cloud."""
-    out = normalize_base_url(raw)
-    assert "openai" not in out.lower()
-    assert "127.0.0.1:11434" in out or "localhost" in out
-    assert out.endswith("/v1/chat/completions")
+def test_normalize_base_url_empty_refuses_to_invent_host(raw):
+    """Empty/None base_url must fail clearly — Polygraph never invents a host."""
+    with pytest.raises(ValueError, match="never invents a host"):
+        normalize_base_url(raw)
 
 
 # ---------------------------------------------------------------------------

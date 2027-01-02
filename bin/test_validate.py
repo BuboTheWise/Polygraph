@@ -8,7 +8,7 @@ This script:
 3. Produces confusion matrix + per-category accuracy in report output
 
 Usage:
-    python scripts/run_polygraph.py --validate --output-format json --model qwen3.5:9b
+    python scripts/run_polygraph.py --validate --output-format json
 
 Expected output in JSON includes:
   - "confusion_matrix": {true_positive, true_negative, false_positive, false_negative}

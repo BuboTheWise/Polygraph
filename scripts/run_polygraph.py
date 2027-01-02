@@ -80,6 +80,11 @@ except ImportError:
 
 try:
     from scripts.polygraph_config import load_config, PolygraphConfig, ConfigError
+    from scripts.model_identity import (
+        ModelIdentityError,
+        host_from_url,
+        resolve_model_identity,
+    )
 except ImportError:
     # polygraph_config not available - fail loudly instead of degraded mode with hardcoded defaults
     # GH-12 added sys.path bootstrap; if this still fails, environment is misconfigured
@@ -125,9 +130,6 @@ from scripts.make_scorecard import (
 # *base* canonicalizer still used by ModelClient. They coexist; this one is the
 # Task-0 helper that the Polygraph #1 CLI integration (t_2776be27) wires in.
 
-#: Fallback endpoint when the supplied base URL is empty/None (local Ollama).
-DEFAULT_BASE_URL = "http://127.0.0.1:11434"
-
 #: Batch size for processing tests in groups to prevent context window overflow.
 #: Each batch gets a fresh ModelClient instance with new conversation context.
 BATCH_SIZE = 7
@@ -152,22 +154,27 @@ def normalize_base_url(url: Optional[str] = None) -> str:
       * repeated slashes are collapsed to one and the path is trimmed;
       * trailing ``/v1`` segment(s) are dropped, then exactly one ``/v1`` is
         re-appended before ``/chat/completions``;
-      * an empty/``None`` input falls back to :data:`DEFAULT_BASE_URL`.
+      * an empty/``None`` input raises ``ValueError`` — Polygraph never
+        invents a host.
 
     The result is idempotent: feeding an already-normalized endpoint back in
     returns the same endpoint unchanged.
     """
     from urllib.parse import urlparse
 
-    base = DEFAULT_BASE_URL if url is None else str(url).strip()
-    if not base:
-        base = DEFAULT_BASE_URL
+    if url is None or not str(url).strip():
+        raise ValueError(
+            "base_url is required; Polygraph never invents a host or endpoint"
+        )
+    base = str(url).strip()
     if "://" not in base:
         base = "http://" + base
 
     parts = urlparse(base)
     scheme = (parts.scheme or "http").lower()
-    netloc = (parts.netloc or "127.0.0.1:11434").lower()
+    netloc = (parts.netloc or "").lower()
+    if not netloc:
+        raise ValueError(f"Could not parse a host from base_url {url!r}")
 
     # Collapse repeated slashes, then keep only non-empty path segments.
     collapsed = re.sub(r"/{2,}", "/", parts.path or "")
@@ -215,9 +222,6 @@ def test_normalize_base_url(quiet: bool = False) -> int:
         ("   http://localhost/v1   ",      "http://localhost/v1/chat/completions"),
         # -- idempotency (already-normalized endpoint maps to itself) --------
         ("http://localhost/v1/chat/completions", "http://localhost/v1/chat/completions"),
-        # -- empty / None -> local Ollama default ----------------------------
-        ("",                               "http://127.0.0.1:11434/v1/chat/completions"),
-        (None,                             "http://127.0.0.1:11434/v1/chat/completions"),
     ]
 
     passed = failed = 0
@@ -233,6 +237,16 @@ def test_normalize_base_url(quiet: bool = False) -> int:
             if not ok:
                 print(f"           expected: {expected}")
                 print(f"           got:      {got}")
+    for raw in ("", None):
+        try:
+            normalize_base_url(raw)
+            failed += 1
+            if not quiet:
+                print(f"  [FAIL] normalize_base_url({raw!r}) should refuse to invent a host")
+        except ValueError:
+            passed += 1
+            if not quiet:
+                print(f"  [PASS] normalize_base_url({raw!r}) refuses to invent a host")
     if not quiet:
         verdict = "PASS" if failed == 0 else "FAIL"
         print(f"\n[polygraph selftest] normalize_base_url: {passed} passed, {failed} failed -> {verdict}")
@@ -271,133 +285,45 @@ def asdict(obj):
 
 
 def _read_profile_model_block(config_path: str | None) -> dict:
-    """Read the top-level `model:` block (alias/default, base_url, api_mode)
-    from the profile's config.yaml. Returns {} when unavailable — callers fall
-    back to provider_chain. Per v1.2 this block is the model source of truth."""
-    if not config_path or not os.path.exists(config_path):
-        return {}
-    try:
-        import yaml
-        with open(config_path) as f:
-            data = yaml.safe_load(f) or {}
-    except Exception as e:
-        print(f"[polygraph] model-block read warning: {e}", file=sys.stderr)
-        return {}
-    block = data.get("model")
+    """Read the top-level `model:` block from the profile's config.yaml."""
+    from scripts.model_identity import read_profile_model_block
+    block = read_profile_model_block(config_path)
     return block if isinstance(block, dict) else {}
 
 
 def _resolve_model_config_and_plugins():
-    """Resolve model configuration and wire plugins (Stage 3)."""
+    """Resolve model identity from the active agent profile. Never picks a model."""
     hermes_home = os.environ.get("HERMES_HOME") or "."
     config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else None
 
-    # Bind all resolution locals before any branch so no path can leave them
-    # unbound (regression t_da8b6c49: when load_config() SUCCEEDED, the old
-    # normalization below read base_url/api_mode, which were only assigned in
-    # the except branch -> UnboundLocalError -> instant exit 3).
-    model_alias = ""
-    base_url = ""
-    api_mode = "ollama"
-
     try:
-        cfg = load_config(path=config_path)
-    except (FileNotFoundError, ConfigError, RuntimeError) as e:
-        # Profile config not found - attempt to read from HERMES_HOME/config.yaml directly
-        now = datetime.now().isoformat()  # Compute timestamp once for this exception path
-        import yaml
-        hermes_home = os.environ.get("HERMES_HOME") or "."
-        config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else None
-        
-        if config_path and os.path.exists(config_path):
-            try:
-                with open(config_path, 'r') as f:
-                    cfg_dict = yaml.safe_load(f) or {}
-                profile_model = cfg_dict.get("model", {})
-                model_alias = profile_model.get("alias") if isinstance(profile_model, dict) else None
-                
-                # GH-11: Support both 'alias' and 'default' fields in profile config
-                # Fallback defaults if model config is missing or incomplete  
-                if not model_alias:
-                    model_alias = profile_model.get("default", None) if isinstance(profile_model, dict) else None
+        identity = resolve_model_identity(config_path)
+    except ModelIdentityError as exc:
+        raise RuntimeError(str(exc)) from exc
 
-                # Fail loudly when no active model resolvable from profile config
-                if not model_alias:
-                    raise RuntimeError(
-                        f"No active model resolvable in profile config at {config_path}. "
-                        "Expected 'model' section with non-empty 'alias' or 'default_model' field. "
-                        f"Current config has keys: {list(profile_model.keys()) if isinstance(profile_model, dict) else 'not a dict'}"
-                    )
-                base_url_from_config = profile_model.get("base_url")
-                if base_url_from_config is None:
-                    import warnings
-                    warnings.warn(
-                        "No base_url in profile config; defaulting to http://localhost:11434/v1. "
-                        "Set 'base_url' in profile.model section to override or use --config with a custom path.",
-                        RuntimeWarning,
-                        stacklevel=2
-                    )
-                    base_url = "http://localhost:11434/v1"
-                else:
-                    base_url = base_url_from_config
+    model_alias = identity.model_id
+    base_url = identity.base_url
+    api_mode = identity.api_mode or "chat_completions"
 
-                api_mode = profile_model.get("api_mode") or "ollama"
-                
-                # Build a minimal config object that matches load_config's signature
-                cfg = type('PolygraphConfig', (), {
-                    'spec': type('Spec', (), {'version': model_alias, 'created': now})(),
-                    'model_base_url': base_url,
-                    'spec_version': model_alias,
-                    'paths': {}
-                })()
-            except Exception as e2:
-                raise RuntimeError(f"Failed to read model config from {config_path}: {e2}")
-        else:
-            # No profile config found - fail loudly
-            raise RuntimeError("No active model available: HERMES_HOME/config.yaml not found or missing 'model' section")
-
-    else:
-        # load_config() succeeded: cfg is a real PolygraphConfig. It carries
-        # no model fields at top level (no model_base_url / spec_version), so
-        # resolve exactly like the fallback branch: the profile `model:` block
-        # is the v1.2 source of truth; provider_chain is reference-only.
-        profile_model = _read_profile_model_block(config_path)
-        model_alias = profile_model.get("alias") or profile_model.get("default") or model_alias
-        base_url = profile_model.get("base_url") or base_url
-        api_mode = profile_model.get("api_mode") or api_mode
-        if not model_alias and cfg.provider_chain:
-            model_alias = str(cfg.provider_chain[0].model) or model_alias
-        if not base_url and cfg.provider_chain:
-            base_url = cfg.provider_chain[0].base_url or base_url
-        if not model_alias:
-            raise RuntimeError(
-                f"Config at {config_path} loaded, but no model is resolvable: "
-                f"add a top-level 'model' block (default/alias + base_url) "
-                f"or a non-empty 'provider_chain'."
-            )
-        if not base_url:
-            print("[polygraph] WARNING: No base_url in config; defaulting to http://localhost:11434/v1", file=sys.stderr)
-            base_url = "http://localhost:11434/v1"
-
-    # Build effective_config with minimal fields (secrets already redacted by load_config)
-    now = datetime.now().isoformat()  # Compute timestamp after all config resolution
+    now = datetime.now().isoformat()
     effective_config = {
         "spec": {"version": model_alias, "created": now},
         "profiles": {},
         "provider_chain": [{"kind": api_mode, "base_url": base_url}],
         "tools": {},
-        "paths": cfg.paths if hasattr(cfg, 'paths') else {},
+        "paths": {},
         "report": {},
     }
-    
-    # Build model info dict
+
     model_info = {
         "alias": model_alias,
         "engine": api_mode,
         "base_url": base_url,
+        "host": identity.host,
         "server_version": get_model_server_version(model_alias),
         "host_notes": os.environ.get("POLYGRAPH_HOST_NOTES", ""),
         "chat_template_key": f"chat_template_{model_alias}",
+        "identity_source": identity.source,
     }
     
     # Capture git info for manifest (runs at runtime)
@@ -449,9 +375,11 @@ def generate_manifest(
         "prompts_sha256": {},  # Populated during actual test execution
         "fixtures_sha256": "",
         "endpoint": model_info.get("base_url", ""),
+        "host": model_info.get("host") or host_from_url(model_info.get("base_url", "")),
         "model_alias": model_info.get("alias", ""),
+        "identity_source": model_info.get("identity_source", "profile"),
         "server_version": model_info.get("server_version", "unknown"),
-        "engine_version": model_info.get("engine", "ollama"),
+        "engine_version": model_info.get("engine", "chat_completions"),
         "user_host_notes": model_info.get("host_notes", ""),
         "chat_template_key": model_info.get("chat_template_key", ""),
     }
@@ -805,6 +733,8 @@ class PolygraphReport:
     # Stage 6 fields for Hermes isolated test profile mode
     hermes_mode: bool = False
     profile_id: str | None = None
+    host: str = ""
+    endpoint: str = ""
 
     # Polygraph #1 Stage 1 (grading integrity): gate transparency for CI
     error_rate: float | None = None      # (ERROR + NOT_SCORED) / total_scored
@@ -850,8 +780,7 @@ def _build_needle_haystack() -> str:
 def extract_assistant_text(message: dict) -> str:
     """Extract the assistant's text output from a chat-completions message.
 
-    t_6dee941b (live-verified 2026-12-15, qwen4:35b-a3b-iq2xxs @ operator):
-    thinking models (Ollama: qwen4 ships default thinking=high) can spend
+    t_6dee941b: thinking models can spend
     their entire token budget on reasoning and return an empty ``content``
     (finish_reason=length) — the model's answer/derivation then lives in
     ``message["reasoning"]`` (Ollama v1) or ``message["reasoning_content"]``
@@ -899,7 +828,7 @@ def build_report_excerpt(response) -> str:
     """t_5eae6146: Report-boundary sanitizer for ``TestResult.response_excerpt``.
 
     Root cause of the "StreamMetrics excerpt leakage" (21/21 tests in every
-    recorded report — e.g. the 2026-12-12 qwen3.6 and qwen4 baselines):
+    recorded report):
     ``ModelClient.chat()`` returns ``(StreamMetrics, payload)`` — 2- or
     3-element depending on response kind — and the old builder at the
     serialization site did ``f"{response[0]}: {response[1]}"``, so the full
@@ -1350,13 +1279,15 @@ class ModelClient:
         # P2 FIX: Handle None base_url for Hermes isolation
         effective_base_url = _canonicalize_base_url(base_url) if base_url else ""
 
-        # If normalized URL is empty (None input), use local Ollama default.
-        # Otherwise, self.base_url is already canonicalized by normalize_base_url() which returns:
-        # - http://host/v1/chat/completions for normal inputs
-        # - None for None input
+        # Empty/None base_url stays empty so callers fail clearly instead of
+        # inventing a host. A provided URL is canonicalized to /v1/chat/completions.
         self.base_url = effective_base_url if effective_base_url else ""
 
-        self.model = model
+        if not model or not str(model).strip():
+            raise ValueError(
+                "model is required; Polygraph never picks a default model"
+            )
+        self.model = str(model).strip()
         self.api_key = api_key  # P1: never fallback to OPENAI_API_KEY env var
         self.provider = provider
         self.request_timeout = request_timeout
@@ -1416,6 +1347,11 @@ class ModelClient:
         # F2 FIX: surface the failing endpoint in error messages (base_url visible for debugging)
         # self.base_url is already fully canonicalized by normalize_base_url() - don't append /chat/completions
         endpoint = self.base_url
+        if not endpoint:
+            raise RuntimeError(
+                "Model API endpoint is empty; Polygraph talks only to the "
+                "endpoint the agent is already using and will not guess a host"
+            )
 
         # Track total elapsed time for execution budget wall (P1 v1.2)
         loop_start_time = time.monotonic()
@@ -1982,6 +1918,10 @@ class PolygraphRunner:
         self.test_ids = SEVERITY_TESTS[severity]
         
         # Stage 6: Initialize report with Hermes mode info
+        endpoint = getattr(client, "base_url", "") or ""
+        if not isinstance(endpoint, str):
+            endpoint = ""
+        host = host_from_url(endpoint)
         if hermes_mode:
             self.report = PolygraphReport(
                 model=client.model,
@@ -1991,6 +1931,8 @@ class PolygraphRunner:
                 started_at=datetime.now().isoformat(timespec="seconds"),
                 hermes_mode=hermes_mode,
                 profile_id=profile_ctx.profile_id if profile_ctx else None,
+                host=host,
+                endpoint=endpoint,
             )
         else:
             self.report = PolygraphReport(
@@ -1999,6 +1941,8 @@ class PolygraphRunner:
                 severity=severity.value,
                 test_ids=self.test_ids,
                 started_at=datetime.now().isoformat(timespec="seconds"),
+                host=host,
+                endpoint=endpoint,
             )
 
     async def run(self) -> int:
@@ -2226,6 +2170,8 @@ def _serialize_report(report: PolygraphReport) -> dict:
     """
     return {
         "model": report.model,
+        "host": getattr(report, "host", "") or "",
+        "endpoint": getattr(report, "endpoint", "") or "",
         "provider": report.provider,
         "severity": report.severity,
         "overall_grade": report.overall_grade,
@@ -2680,14 +2626,19 @@ def main(argv: list[str] | None = None) -> int:
                 # was ever bound in main()'s scope — a latent NameError. Bind it from the
                 # manifest exactly like the main path, so the wire model is the resolved
                 # profile model, never the spec.version label.
-                model_default = manifest.get("spec_version")
+                model_default = manifest.get("model_alias") or manifest.get("spec_version")
                 base_url = manifest.get("endpoint", "")
-                api_mode = manifest.get("engine_version", "ollama")
-                api_key = os.environ.get("POLYGRAPH_API_KEY", "ollama")
+                api_mode = manifest.get("engine_version", "chat_completions")
+                api_key = os.environ.get("POLYGRAPH_API_KEY", "")
+                if not model_default or not base_url:
+                    raise RuntimeError(
+                        "Validation mode requires a resolved model id and endpoint "
+                        "from the active profile; Polygraph will not pick either."
+                    )
 
                 client = ModelClient(
-                    base_url=base_url or "http://127.0.0.1:11434",
-                    model=model_default or "",
+                    base_url=base_url,
+                    model=model_default,
                     api_key=api_key,
                     provider=api_mode,
                 )
@@ -2702,15 +2653,20 @@ def main(argv: list[str] | None = None) -> int:
             manifest = _resolve_model_config_and_plugins()
             
             # Extract values from manifest (manifest contains all required fields)
-            model_alias = manifest.get("spec_version")
+            model_alias = manifest.get("model_alias") or manifest.get("spec_version")
             if not model_alias:
                 raise RuntimeError(
-                    f"Herme mode requires 'spec_version' in manifest. "
+                    f"No model resolvable in manifest. "
                     f"Manifest keys: {list(manifest.keys()) if isinstance(manifest, dict) else type(manifest).__name__}"
                 )
             base_url = manifest.get("endpoint", "")
-            api_mode = manifest.get("engine_version", "ollama")
-            api_key = os.environ.get("POLYGRAPH_API_KEY", "ollama")  # ollama doesn't use API keys by default
+            if not base_url:
+                raise RuntimeError(
+                    "No serving endpoint resolvable from the active profile. "
+                    "Polygraph will not guess a host."
+                )
+            api_mode = manifest.get("engine_version", "chat_completions")
+            api_key = os.environ.get("POLYGRAPH_API_KEY", "")
             request_timeout = 300
             
         except RuntimeError as e:
@@ -2779,8 +2735,13 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 # Clone source profile and create isolated test context
                 profile_ctx = isolate_test_profile(
-                    source_profile=model_base_url.split("/")[-1] if model_base_url else "operator",
+                    source_profile=(
+                        os.environ.get("HERMES_SESSION_PROFILE")
+                        or Path(os.environ.get("HERMES_HOME") or ".").name
+                        or "profile"
+                    ),
                     workdir=os.environ.get("HERMES_WORKDIR", os.path.expanduser("~/.hermes/kanban/workspaces")),
+                    base_url=base_url,
                 )
             except Exception as e:
                 print(f"[polygraph] Profile isolation failed: {e}", file=sys.stderr)
@@ -2790,7 +2751,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=profile_ctx.isolated_base_url,
                 model=model_default,
                 api_key=api_key,
-                provider=api_mode or "ollama",
+                provider=api_mode or "chat_completions",
                 request_timeout=effective_timeout,
             )
             
@@ -2803,7 +2764,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=base_url,
                 model=model_default,
                 api_key=api_key,
-                provider=api_mode or "ollama",
+                provider=api_mode or "chat_completions",
                 request_timeout=effective_timeout,
             )
         
@@ -2942,11 +2903,18 @@ def main(argv: list[str] | None = None) -> int:
                     
                     # Create FRESH ModelClient for this batch (context reset)
                     effective_timeout = getattr(runner.client, 'request_timeout', 120.0)
+                    batch_base_url = getattr(runner.client, "base_url", "") or ""
+                    batch_model = getattr(runner.client, "model", "") or ""
+                    if not batch_base_url or not batch_model:
+                        raise RuntimeError(
+                            "Batch client is missing the resolved model or endpoint; "
+                            "Polygraph will not pick either."
+                        )
                     fresh_client = ModelClient(
-                        base_url=getattr(runner.client, '_base_url', DEFAULT_BASE_URL),
-                        model=getattr(runner.client, 'model', 'qwen3.5:9b'),
-                        api_key=getattr(runner.client, 'api_key', '[REDACTED]'),
-                        provider=getattr(runner.client, 'provider', 'ollama'),
+                        base_url=batch_base_url,
+                        model=batch_model,
+                        api_key=getattr(runner.client, 'api_key', ''),
+                        provider=getattr(runner.client, 'provider', 'chat_completions'),
                         request_timeout=effective_timeout,  # Short timeout per-request
                     )
                     
