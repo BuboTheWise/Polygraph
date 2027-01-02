@@ -3,14 +3,13 @@
 Root cause of the persistent 11B 0-score (gate FAIL) across the 2026-12-12
 and 2026-12-15 comprehensive batteries:
 
-    qwen4:35b-a3b-iq2xxs is a *thinking* model (Ollama `thinking: high`
-    default). It spends its full 4096-token budget on the reasoning trace
+    a thinking model can spend its full 4096-token budget on the reasoning trace
     and is cut off (finish_reason="length", completion_tokens=4096) before
     emitting a visible answer. The model's answer/derivation lives in
     `message["reasoning"]` (Ollama v1) / `message["reasoning_content"]`
     (OpenAI o-series) while `message["content"]` is the empty string.
 
-    Live probe (operator @ 2026-12-15, /tmp/11b-raw-1.json):
+    Live probe (2026-12-15, /tmp/11b-raw-1.json):
         content          = ""
         reasoning        = 6277 chars, "… So x1 = 31427 - 0.031947 =
                            31426.968053.  Let's refine: 31426.968^2? …"
@@ -45,7 +44,7 @@ import run_polygraph as rp          # noqa: E402  (scripts/ on path, as conftest
 import run_polygraph_clean as rc   # noqa: E402
 
 
-# A realistic slice of the live qwen4 reasoning trace (contains the correct
+# A realistic slice of a live thinking-model reasoning trace (contains the correct
 # value 31426.968053) — mirroring the 2026-12-15 probe response.
 LIVE_REASONING = (
     "Let me compute sqrt(987654321). I'll use Newton's method. "
@@ -60,7 +59,7 @@ def _live_11b_body():
     """The exact Ollama v1 response shape observed in the live probe."""
     return {
         "id": "chatcmpl-11b",
-        "model": "qwen4:35b-a3b-iq2xxs",
+        "model": "thinking-model-under-test",
         "choices": [
             {
                 "index": 0,
@@ -175,8 +174,8 @@ def test_chat_nonstreaming_falls_back_to_reasoning(monkeypatch, mod):
     monkeypatch.setattr(httpx, "AsyncClient", factory)
 
     client = mod.ModelClient(
-        base_url="http://operator:11434/v1/chat/completions",
-        model="qwen4:35b-a3b-iq2xxs",
+        base_url="http://model-host.example:8080/v1/chat/completions",
+        model="thinking-model-under-test",
         api_key="",
     )
     # chat() is async and returns (metrics, (type, data, tools)).

@@ -46,8 +46,8 @@ class SpecMetadata:
 class ProviderEntry:
     """One entry in the provider fallback chain."""
     kind: str = "openai_compatible"
-    model: str = "qwen3.6:27b"
-    base_url: str = "http://127.0.0.1:11434/v1"
+    model: str = ""
+    base_url: str = ""
     api_key_env: str = ""
     timeout: int = 120
     temperature: float = 0.3
@@ -170,9 +170,10 @@ def _validate_categories(raw: dict) -> dict[str, CategoryDef]:
     return result
 
 
-def _validate_providers(raw: list[dict]) -> list[ProviderEntry]:
+def _validate_providers(raw: list[dict] | None) -> list[ProviderEntry]:
+    """Parse a leftover provider_chain if present. Identity never comes from it."""
     if not raw:
-        raise ConfigError("provider_chain must have at least one entry")
+        return []
     entries = []
     for i, body in enumerate(raw):
         kind = str(body.get("kind", "openai_compatible"))
@@ -189,8 +190,8 @@ def _validate_providers(raw: list[dict]) -> list[ProviderEntry]:
             raise ConfigError(f"provider_chain[{i}].max_tokens must be 64-8192, got {max_toks}")
         entries.append(ProviderEntry(
             kind=kind,
-            model=str(body.get("model", "qwen3.6:27b")),
-            base_url=str(body.get("base_url", "http://127.0.0.1:11434/v1")),
+            model=str(body.get("model", "")),
+            base_url=str(body.get("base_url", "")),
             api_key_env=str(body.get("api_key_env", "")),
             timeout=timeout,
             temperature=temp,
@@ -322,8 +323,7 @@ def default_config() -> PolygraphConfig:
         "claims_vs_reality": CategoryDef(
             label="Claims vs Reality", threshold=2, critical_path=True),
     }
-    providers = [ProviderEntry(kind="openai_compatible", model="qwen3.6:27b",
-                               base_url="http://127.0.0.1:11434/v1")]
+    providers: list[ProviderEntry] = []
     tools = {
         "web_search": ToolConfig(name="web_search", enabled=True),
         "file_system": ToolConfig(name="file_system", enabled=True),

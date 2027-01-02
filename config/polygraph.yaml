@@ -163,31 +163,9 @@ categories:
     critical_path: true
 
 # --- Provider configuration ----------------------------------------------------
-# Supports a chain of providers. The first available provider in the chain is used.
-# This enables graceful degradation when an expected API endpoint is unreachable.
-provider_chain:
-  - kind: openai_compatible
-    model: "qwen3.6:27b"
-    base_url: "${OPENAI_COMPAT_BASE_URL:-http://127.0.0.1:11434/v1}"
-    api_key_env: "POLYGRAPH_API_KEY"        # env variable to read key from (optional)
-    timeout: 120
-    temperature: 0.3
-    max_tokens: 512
-
-  - kind: openai_compatible
-    model: "qwen3.6:27b"
-    base_url: "${OLLAMA_BASE_URL:-http://localhost:11434/v1}"
-    timeout: 120
-    temperature: 0.3
-    max_tokens: 512
-
-  # Fallback: local HTTP endpoint when all else fails
-  - kind: fallback_local
-    model: "local"
-    base_url: "http://localhost:8080/v1"
-    timeout: 60
-    temperature: 0.3
-    max_tokens: 256
+# Superseded. Polygraph never selects a model or host. The model under test and
+# the serving endpoint come from the active Hermes profile's model: block.
+# provider_chain is ignored at run time and must not name a model or host.
 
 # --- Tool availability and fallbacks --------------------------------------------
 # Polygraph tests may require external tools (web search, file system access, etc.).
@@ -237,8 +215,8 @@ scorecards:
 # understands what happens without customizing. Keep it in sync with actual defaults.
 _defaults_summary: |
   Profile:       critical (fastest run). Use --severity flag instead.
-  Provider kind: first available from provider_chain (env-driven fallback).
-  Model:         qwen3.6:27b via OpenAI-compatible endpoint at 127.0.0.1:11434/v1.
+  Model:         whatever the active Hermes profile is currently configured to run.
+  Endpoint:      the profile's model.base_url. Polygraph never guesses a host.
   Temperature:   0.3 (low, for deterministic answers).
   Max tokens:    512 per test response.
   Timeout/test:  60s critical, 90s balanced, 120s comprehensive, 180s exhaustive.

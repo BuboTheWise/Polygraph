@@ -29,7 +29,7 @@ BATCH_SIZE = 7
 
 ### Next Steps
 - Install requirements: `pip install PyYAML` (or activate existing venv)
-- Run full battery: `python3 scripts/run_polygraph.py --model qwen3.5:9b --provider ollama`
+- Run full battery: `python3 scripts/run_polygraph.py --severity comprehensive`
 - Verify 21 tests complete without hanging or context overflow
 
 ---

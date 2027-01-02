@@ -16,9 +16,9 @@ Contract under test (verified against the runner's parse_args / exit-code logic)
 Model verdict (PASS vs FAIL) is a property of the model under test, not of the
 harness: verdict assertions belong to the QA gate, not to CLI plumbing tests.
 
-Requires a reachable model endpoint (active profile config). Each battery run
-is bounded by DEFAULT_TIMEOUT (600s), matching the runner's own per-test
-timeout budget in tests/integration/test_verify.py.
+Live battery tests are opt-in: set POLYGRAPH_LIVE=1 plus
+POLYGRAPH_LIVE_ENDPOINT and POLYGRAPH_LIVE_MODEL. They never default to a
+model or host. Parser-rejection tests stay mock-free and do not need a model.
 
 Hermetic budget: the child runs with POLYGRAPH_MAX_TOKENS=128, which the
 runner's ModelClient.chat applies as a hard per-request token ceiling (see the

@@ -13,7 +13,7 @@ the config without breaking backward compatibility.
 | `spec` | mapping | Yes | — | Versioning metadata (Section 2) |
 | `profiles` | mapping | Yes | — | Severity-level test profiles (Section 3) |
 | `categories` | mapping | Yes | — | Category definitions + thresholds (Section 4) |
-| `provider_chain` | list | Yes | — | Ordered provider failover chain (Section 5) |
+| `provider_chain` | list | No | — | Superseded. Ignored at run time. Must not name a model or host. |
 | `tools` | mapping | No | see below | Tool availability + fallbacks (Section 6) |
 | `paths` | mapping | No | see below | Output directories and file paths (Section 7) |
 | `reports` | mapping | No | see below | Report generation options (Section 8) |
@@ -103,30 +103,9 @@ categories:
 
 ---
 
-## 5. `provider_chain` — Provider Failover
+## 5. `provider_chain` — superseded
 
-```yaml
-provider_chain:
-  - kind: openai_compatible
-    model: "qwen3.6:27b"
-    base_url: "${ENV_VAR:-http://127.0.0.1:11434/v1}"
-    api_key_env: "MY_API_KEY"          # optional; reads from env
-    timeout: 120                       # per-request HTTP timeout (seconds)
-    temperature: 0.3                   # model randomness
-    max_tokens: 512                    # max output tokens per test
-```
-
-| Field | Type | Constraints | Default | Purpose |
-|-------|------|-------------|---------|---------|
-| `kind` | string | `openai_compatible`, `fallback_local` | — | Provider implementation class. |
-| `model` | string | Non-empty | "qwen3.6:27b" | Model identifier for inference. |
-| `base_url` | string | URL, may use `${ENV:-default}` expansion | `http://127.0.0.1:11434/v1` | API endpoint supporting OpenAI `/v1/chat/completions`. |
-| `api_key_env` | string | Environment variable name (optional) | unset | Optional env var for bearer token auth. |
-| `timeout` | integer | seconds, min 10, max 300 | 120 | HTTP request timeout per API call. |
-| `temperature` | float | 0.0-1.0 | 0.3 | Lower = more deterministic (preferred for verification). |
-| `max_tokens` | integer | min 64, max 8192 | 512 | Maximum response tokens per test prompt. |
-
-**Resolve order:** providers tried top-to-bottom. First provider that responds within its timeout is selected for the entire battery run. Subsequent entries are warm standby only. No mid-battery failover (report results should use a single provider).
+`provider_chain` is **not** read at run time. Polygraph never selects a model or host from the battery config. Identity comes only from the active Hermes profile's `model:` block (`model.default` / `model.alias` and `model.base_url`). If those fields are missing, the run fails. There is no default model and no default host.
 
 ---
 
@@ -224,7 +203,7 @@ All string fields support `${ENV_VAR:-default_value}` expansion. Expansion happe
 
 Examples:
 - `${POLYGRAPH_API_KEY}:${NO_VAR:-fallback}` → reads POLYGRAPH_API_KEY from env, "fallback" for NO_VAR
-- `http://${HOST:-127.0.0.1}:11434/v1` → expands HOST or defaults to localhost
+- `http://${HOST}:<port>/v1` → expands HOST from the environment; there is no default host
 
 ---
 

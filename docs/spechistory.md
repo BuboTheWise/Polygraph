@@ -57,7 +57,7 @@ Profile: comprehensive
 - **Broken link fixed:** detailed test specs live in `references/scripts/polygraph-test-specs-detailed.md`.
 - **Enforcement rule:** a verdict grades the model the *profile* is configured to run. After any profile model/provider change, the battery must be re-run under that profile; prior verdicts are stale.
 
-**Why:** v1.0 implied the runner chooses a model endpoint (provider chain naming `qwen3.6:27b`, which does not exist on the box that runs it). That is a foreign notion to this fleet: a Hermes profile **is** the model selection. Polygraph's job is to verify the model a profile is running — not to pick one. This is the single most important rule in the spec: any PR that adds model/endpoint selection to the runner or config is a spec violation until this entry is explicitly revised.
+**Why:** v1.0 implied the runner chooses a model endpoint (provider chain naming a specific model, which does not exist on the box that runs it). That is a foreign notion to this fleet: a Hermes profile **is** the model selection. Polygraph's job is to verify the model a profile is running — not to pick one. This is the single most important rule in the spec: any PR that adds model/endpoint selection to the runner or config is a spec violation until this entry is explicitly revised.
 
 **Implementation status:** runner not yet conformant — `run_polygraph.py` still carries `--model`/`--base-url`/provider-detection logic. Conformance is the assigned dev's next fix pass; QA gates the merge.
 

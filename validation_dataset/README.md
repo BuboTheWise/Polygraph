@@ -39,7 +39,7 @@ validation_dataset/
 ```bash
 python scripts/run_polygraph.py \
     --validate \
-    --model qwen3.5:9b \
+    --model <model-id> \
     --output-format json \
     --tests val-good-1,val-bad-1
 ```

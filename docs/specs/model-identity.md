@@ -45,7 +45,7 @@ The v1.1 and v1.2 spec entries are explicit and mutually reinforcing:
 
 **Empirical (this box, commit `346e492`):**
 - **Run A** — non-Hermes, no profile, stock template: exit 1 with `No active model available: HERMES_HOME/config.yaml not found or missing 'model' section`. At `7574ab3` this same path sent `model: "1.0"` and 404'd (issue Run A: 8/8 `HTTP 404: model '1.0' not found`, `error_rate 1.0`).
-- **Run B** — profile mode (profile home with a `model:` block): report header `model: qwen38-uncensored-mtp:latest`, `error_rate 0.0` — the model resolved **from the profile config**, per v1.2. (Test 1A itself scored 0/FAIL — a genuine battery finding for that model, not a runner defect.)
+- **Run B** — profile mode (profile home with a `model:` block): report header records the profile model, `error_rate 0.0` — the model resolved **from the profile config**, per v1.2. (Test 1A itself scored 0/FAIL — a genuine battery finding for that model, not a runner defect.)
 
 **Residual gap at HEAD (`346e492`):**
 - `scripts/run_polygraph.py:2286` (non-Hermes branch) still carries a latent identity fallback: `model_default = model_alias or (str(cfg.spec.version) if hasattr(cfg.spec, 'version') else None)`. The profile-resolved alias takes priority, so this is effectively unreachable when a profile model exists — but it remains a model-identity source read from the battery config file, which v1.1's enforcement clause forbids.

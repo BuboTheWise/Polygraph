@@ -156,7 +156,7 @@ async def parse_sse_stream(raw_stream: str | list[str], buffer_size: int = 65536
 async def stream_with_metrics(
     response_data: Union[list[dict[str, Any]], None] = None,
     prompt: str = "",
-    model: str = "qwen3.5:9b",
+    model: str = "",
     timeout: float | None = 300,
 ) -> AsyncGenerator[tuple[StreamMetrics, dict[str, Any]], None]:
     """Async generator that streams model response with metrics collection.

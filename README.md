@@ -14,13 +14,24 @@ This separates Polygraph from "how does the model sound" assessments — it meas
 
 ## Operating Model (v1.2 — normative)
 
-Polygraph runs **inside a Hermes profile**, not against a model endpoint it chooses. The model under test is **whatever model that profile is currently configured to use**, read from the profile's own Hermes config.
+Polygraph runs **inside a Hermes profile**, not against a model endpoint it chooses. The model under test is **whatever model that profile is currently configured to use**, read from the profile's own Hermes config. Polygraph has zero knowledge of model catalogs: it detects the current model, talks only to the endpoint that agent is already using, and records the detected model id, host, and endpoint in the report.
 
 Consequences — these are rules, not suggestions:
 
 - **No model selection in Polygraph.** No `--model`, `--base-url`, or `--api-key` flags. No provider chain, no endpoint list, no model name in the config file. The profile *is* the model selection.
+- **Never load or pin a different model.** Polygraph does not choose, pull, or keep a model alive. It never sends `keep_alive`, never calls `/api/generate`, and never contacts a host other than the agent's configured endpoint.
+- **Fail closed.** If the model id or serving endpoint cannot be determined, the run exits with a clear error. Polygraph never invents a model or a host.
 - **One profile, one verdict.** Testing a profile means running the battery under that profile's home; the result grades that profile's configured model, nothing else.
 - **Stale after change.** After a profile's model or provider changes, re-run the battery under that profile — previous verdicts are stale.
+
+### Cycle every installed model
+
+1. In the Hermes agent, pick a model from the model dropdown.
+2. In that agent's chat, say `run polygraph`.
+3. Read the report. It names the model id, host, and endpoint that were actually used.
+4. Switch the dropdown to the next installed model and repeat.
+
+Polygraph does not need to be told which model is selected. Switching the dropdown is the selection.
 
 ### Resolution Mechanism (v1.2)
 
@@ -28,11 +39,12 @@ How the runner learns which model to verify — the concrete, testable form of t
 
 1. **Active profile** is identified by the Hermes runtime: `HERMES_HOME` (e.g. `~/.hermes/profiles/<profile>`) and `HERMES_SESSION_PROFILE` (e.g. `<profile>`). The invocation must be made under that profile home.
 2. **Selection = the top-level `model:` block** of `$HERMES_HOME/config.yaml`:
-   - `model.default` → the model name (e.g. `qwen3.5:9b`, `llama3.1:8b`)
-   - `model.base_url` → the endpoint, **already `/v1`-qualified** (e.g. `http://<ollama-host>:11434/v1`)
+   - `model.default` → the model name currently selected on the agent
+   - `model.base_url` → the endpoint the agent is already using, **already `/v1`-qualified**
    - `model.api_mode` → the wire format; current fleet profiles are `chat_completions`
-   - `model.api_key` → optional; Ollama profiles set none
-3. **Wire call:** POST `{base_url}/chat/completions` with an OpenAI-compatible `{messages[]}` payload, and parse `choices[0].message.content`. No `/api/generate` path, no `provider in (...)` branching, no `base_url.strip(...)` URL surgery, no `POLYGRAPH_*` env overrides of identity.
+   - `model.api_key` → optional
+   If `base_url` is present but the model id is missing, Polygraph may issue a **read-only** query of that same endpoint (Ollama `/api/ps`, otherwise OpenAI-compatible `/v1/models`) to record the currently served model. It never POSTs to load a model.
+3. **Wire call:** POST `{base_url}/chat/completions` with an OpenAI-compatible `{messages[]}` payload, and parse `choices[0].message.content`. Works with Ollama and other OpenAI-compatible endpoints. No `/api/generate` path, no `keep_alive`, no `provider in (...)` branching, no `POLYGRAPH_*` env overrides of identity.
 
 The `providers:` map and `provider_chain` in `config/polygraph.yaml` are **superseded** — reference only, not read at run time.
 
@@ -73,6 +85,8 @@ python3 scripts/run_polygraph.py --severity exhaustive --output results.json
 
 The default severity is `comprehensive`; pass `--severity` explicitly. Set `HERMES_HOME` to the intended profile and leave concurrency at its default of 1. Use `--no-contribute-scorecard` for a run that should not file a scorecard.
 
+Typical Hermes workflow: pick a model in the dropdown, say `run polygraph` in chat, then repeat for the next model. See [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
 Read the verdict from the JSON report (`overall_grade` and `gate_reason`). In fish, when piping output to `tee`, the runner's exit code is `$pipestatus[1]`. See [SKILL.md](SKILL.md) for exit codes and failure diagnosis. Offline regression tests for scoring and configuration:
 
 ```fish
@@ -80,6 +94,17 @@ python3 -m pytest tests/test_score_response_branches.py tests/test_config_resolu
 ```
 
 > **Identity boundary:** the model tested is whatever the active Hermes profile runs. `POLYGRAPH_CONFIG` selects only the battery config (severity, thresholds, timeouts) — never the model — and `spec.version` is provenance metadata, never a model name. See Operating Model → *Battery Config vs. Model Identity*; [issue #18](https://github.com/BuboTheWise/polygraph/issues/18) (ruling in `docs/specs/model-identity.md`, commit `b6edfea`).
+
+Offline tests use mocks. A live battery against a real endpoint is opt-in only:
+
+```bash
+export POLYGRAPH_LIVE=1
+export POLYGRAPH_LIVE_ENDPOINT="<agent-endpoint>"
+export POLYGRAPH_LIVE_MODEL="<model-id-from-the-agent>"
+python3 -m pytest test_cli_integration.py tests/integration/test_verify.py
+```
+
+If any of those variables is unset, live tests are skipped. They never default to a model or host.
 
 ## Test Categories
 

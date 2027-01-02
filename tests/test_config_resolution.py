@@ -97,11 +97,10 @@ def test_success_path_resolves_model_block(tmp_path, monkeypatch):
 
 
 def test_success_path_falls_back_to_provider_chain(tmp_path, monkeypatch):
-    """No ``model:`` block: success path must resolve from provider_chain[0]."""
+    """No ``model:`` block: resolution must fail. provider_chain is not identity."""
     _write_profile(tmp_path, monkeypatch, PROFILE_CONFIG_CHAIN_ONLY)
-    manifest = run_polygraph._resolve_model_config_and_plugins()
-    assert manifest["model_alias"] == "legacy-chain-model"
-    assert manifest["endpoint"] == "http://127.0.0.1:9999/v1"
+    with pytest.raises(RuntimeError, match="endpoint|model|profile"):
+        run_polygraph._resolve_model_config_and_plugins()
 
 
 def test_fallback_path_resolves_model_block(tmp_path, monkeypatch):
